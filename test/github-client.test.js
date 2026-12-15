@@ -231,3 +231,73 @@ test('fetchFileText 解码 base64 内容', async () => {
 test('缺少 token 时直接拒绝创建客户端', () => {
   assert.throws(() => createGithubClient({ token: '' }), (err) => err.code === 'unauthorized');
 });
+
+/** 代理把大请求改写成 GitHub 的 HTML 错误页：不是 API 响应，应视为传输层故障 */
+function htmlResponse(status = 400) {
+  return {
+    ok: false,
+    status,
+    headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+    json: async () => {
+      throw new Error('不是 JSON');
+    },
+    text: async () => '<html><head><title>Bad request</title></head><body>Whoa there!</body></html>',
+  };
+}
+
+function syncRoutes(blobHandler) {
+  return {
+    [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
+    [GET(TREE)]: jsonResponse({ tree: [], truncated: false }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [POST('/repos/o/r/git/blobs')]: blobHandler,
+    [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
+    [POST('/repos/o/r/git/commits')]: jsonResponse({ sha: 'commitNew' }),
+    [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
+  };
+}
+
+test('blob 上传收到 HTML 400 时按传输层故障重试，第二次成功', async () => {
+  let blobAttempts = 0;
+  const fetchImpl = fakeFetch(
+    syncRoutes(() => {
+      blobAttempts += 1;
+      return blobAttempts === 1 ? htmlResponse(400) : jsonResponse({ sha: 'blobNew' });
+    })
+  );
+
+  const result = await client(fetchImpl).syncFiles({
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+    files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: null }],
+  });
+
+  assert.equal(blobAttempts, 2);
+  assert.equal(result.commitSha, 'commitNew');
+});
+
+test('HTML 错误页持续出现时重试到上限后抛出，且不产生远端提交', async () => {
+  let blobAttempts = 0;
+  const fetchImpl = fakeFetch(
+    syncRoutes(() => {
+      blobAttempts += 1;
+      return htmlResponse(400);
+    })
+  );
+
+  await assert.rejects(
+    client(fetchImpl).syncFiles({
+      owner: 'o',
+      repo: 'r',
+      branch: 'main',
+      message: 'msg',
+      files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: null }],
+    }),
+    (err) => err.code === 'invalid_response'
+  );
+
+  assert.equal(blobAttempts, 3);
+  assert.ok(!fetchImpl.calls.some((call) => call.startsWith('POST ' + API + '/repos/o/r/git/commits')));
+});

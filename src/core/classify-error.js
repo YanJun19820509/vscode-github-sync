@@ -18,6 +18,16 @@ function classifyError(err) {
     };
   }
 
+  if (err && err.interrupted) {
+    return {
+      ...base,
+      code: 'github_invalid_response',
+      message: 'GitHub 返回了非 JSON 响应（HTTP ' + status + '）：请求很可能被代理或网络改动过',
+      suggestion: '这类大请求失败通常会自行重试成功；若持续失败，检查代理（githubSync.proxy）稳定性后重试',
+      retryable: true,
+    };
+  }
+
   if (status === 401 || (err && err.code === 'unauthorized')) {
     return {
       ...base,

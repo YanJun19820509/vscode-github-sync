@@ -47,7 +47,10 @@ function createGithubClient({
     let githubMessage = '';
     let rawSnippet = '';
     let rateLimited = false;
+    let interrupted = false;
     try {
+      const contentType =
+        res.headers && typeof res.headers.get === 'function' ? String(res.headers.get('content-type') || '') : '';
       const text = await res.text();
       rawSnippet = text.replace(/\s+/g, ' ').trim().slice(0, 200);
       try {
@@ -58,6 +61,9 @@ function createGithubClient({
         }
       } catch (err) {
         githubMessage = '';
+        // GitHub API 只返回 JSON：收到 HTML 说明报文在链路上被截断改写过（典型是企业代理），
+        // 这种失败按传输层故障重试，而不是当成「请求非法」直接放弃
+        interrupted = /text\/html/i.test(contentType) || /^</.test(rawSnippet);
       }
     } catch (err) {
       rawSnippet = '';
@@ -65,12 +71,22 @@ function createGithubClient({
     if (res.headers && typeof res.headers.get === 'function') {
       rateLimited = res.headers.get('x-ratelimit-remaining') === '0';
     }
-    const detail = githubMessage || (rawSnippet ? '响应体 ' + rawSnippet : '响应体为空');
+    const detail = interrupted
+      ? '响应不是 GitHub API 的 JSON（' + (rawSnippet ? '响应体 ' + rawSnippet : '响应体为空') + '）'
+      : githubMessage || (rawSnippet ? '响应体 ' + rawSnippet : '响应体为空');
     const dumpSuffix = res.debugDumpPath ? '（报文转储：' + res.debugDumpPath + '）' : '';
     return new AppError(
-      'http_error',
+      interrupted ? 'invalid_response' : 'http_error',
       'GitHub 请求失败 ' + url.replace(baseUrl, '') + '（HTTP ' + res.status + '）：' + detail + dumpSuffix,
-      { status: res.status, githubMessage, rawBody: rawSnippet, debugDumpPath: res.debugDumpPath, stage, rateLimited }
+      {
+        status: res.status,
+        githubMessage,
+        rawBody: rawSnippet,
+        debugDumpPath: res.debugDumpPath,
+        stage,
+        rateLimited,
+        interrupted,
+      }
     );
   }
 
