@@ -2,7 +2,7 @@
   "name": "github-sync-vscode",
   "displayName": "GitHub 同步",
   "description": "把暂存区的一次性变更以单个提交写入 GitHub 远端分支，不走 git push 上传通道",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "local",
   "repository": {
     "type": "git",
@@ -22,7 +22,8 @@
   ],
   "scripts": {
     "test": "node --test",
-    "icon": "node scripts/make-icon.js"
+    "icon": "node scripts/make-icon.js",
+    "package": "node scripts/package.js"
   },
   "contributes": {
     "viewsContainers": {

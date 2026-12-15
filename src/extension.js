@@ -565,18 +565,19 @@ async function logAuthStatus() {
     const source =
       session.source === 'vscode-github'
         ? 'VS Code 内置 GitHub 认证' + (session.label ? '（@' + session.label + '）' : '')
-        : '设备授权 token（保存在 SecretStorage，重启窗口后仍有效）';
+        : '已保存的 GitHub token（保存在 SecretStorage，重启窗口后仍有效）';
     log.appendLine('已授权：' + source);
     log.appendLine('可用入口：');
     log.appendLine('  侧边栏 GitHub 同步控制面板 —— 同步、比对、差异、配置、授权、日志都在面板里');
     log.appendLine('  命令面板「GitHub 同步：…」与源代码管理标题栏的云上传/比对图标仍然可用');
   } catch (err) {
     log.appendLine('未授权：' + err.message);
-    log.appendLine('授权步骤：');
-    log.appendLine('  1. 在侧边栏控制面板点「登录 GitHub」（或命令面板执行「GitHub 同步：登录 GitHub」）');
-    log.appendLine('  2. 内置 GitHub 认证不可用时自动改用设备授权，此时需要先在面板或设置里填入启用了 Device Flow 的 OAuth App Client ID');
-    log.appendLine('  3. 按弹窗提示打开 github.com/login/device，输入设备码并点 Authorize（scope 为 repo）');
-    log.appendLine('  4. token 会存入 SecretStorage，之后重启窗口无需重新授权');
+    log.appendLine('授权步骤（两种方式任选其一）：');
+    log.appendLine('  方式一 设备授权：在侧边栏控制面板点「登录 GitHub」（或命令面板执行「GitHub 同步：登录 GitHub」）');
+    log.appendLine('    需要先在面板或设置里填入启用了 Device Flow 的 OAuth App Client ID');
+    log.appendLine('    授权页会自动打开、设备码会自动复制到剪贴板，在网页上粘贴并点 Authorize（scope 为 repo）即可');
+    log.appendLine('  方式二 Personal Access Token：在面板点「用 Token 登录」自动打开 github.com/settings/tokens，生成后粘贴回面板保存');
+    log.appendLine('  token 会存入 SecretStorage，之后重启窗口无需重新授权');
     log.appendLine('  若访问 GitHub 被拦截，先在面板或设置里配置代理');
   }
 }
@@ -677,6 +678,12 @@ const panelOps = {
   signIn: async () => {
     await runSignIn();
     return { message: '已登录 GitHub' };
+  },
+  openTokenPage: () => auth.openTokenPage(),
+  savePat: async (token) => {
+    const value = await auth.saveManualToken({ context: extContext, token });
+    log.appendLine('已保存手动填写的 GitHub token（尾号 ' + value.slice(-4) + '）');
+    return { message: 'token 已保存（尾号 ' + value.slice(-4) + '），后续同步会直接使用它' };
   },
   signOut: async () => {
     await runSignOut();

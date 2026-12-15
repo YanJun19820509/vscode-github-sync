@@ -40,7 +40,8 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 1. 点活动栏的 **GitHub 同步** 图标打开控制面板（或命令面板执行 **GitHub 同步：打开控制面板**）
 2. 在面板点 **登录 GitHub**
    - 优先走 VS Code 内置 GitHub 认证（免注册 OAuth App）
-   - 内置认证不可用时自动退回设备授权：在面板「配置」里填 `OAuth App Client ID`（需启用 Device Flow），再点一次即可
+   - 内置认证不可用时自动退回设备授权：在面板「配置」里填 `OAuth App Client ID`（需启用 Device Flow），再点一次即可。设备码会自动复制到系统剪贴板、授权页会自动打开，只需在网页上粘贴设备码并点 Authorize
+   - 不想走设备授权时，点 **用 Token 登录**：自动打开 `github.com/settings/tokens`，生成 token（勾选 `repo`）后粘贴回面板保存
 3. 一般情况下无需配置仓库信息：`owner` / `repo` 会从 `origin` 远端地址解析，`branch` 取当前本地分支；面板顶部会显示解析结果
 4. 在多仓库工作区、或 origin 不是目标仓库时，在面板「配置」里显式填写 `owner` / `repo` / `branch`
 
@@ -50,8 +51,8 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 
 | 区域 | 内容 |
 | --- | --- |
-| 状态 | 授权来源（内置认证 / 设备授权 token）、目标 `owner/repo@branch`、解析失败原因 |
-| 提交与动作 | 提交信息输入框、**同步暂存区到远端**、**比对本地与远端**、**查看差异**、**输出日志**、**登录 / 退出登录** |
+| 状态 | 授权来源（内置认证 / 已保存的 token）、目标 `owner/repo@branch`、解析失败原因 |
+| 提交与动作 | 提交信息输入框、**同步暂存区到远端**、**比对本地与远端**、**查看差异**、**输出日志**、**登录 GitHub / 用 Token 登录 / 退出登录** |
 | 暂存区 | 待同步文件清单，每行可点「差异」直接和远端比对 |
 | 同步结果 | 最近一次同步的提交 sha 与逐文件状态（写入 / 删除 / 冲突 / 拒绝） |
 | 比对结果 | 逐文件的本地 sha、远端 sha 与一致状态 |

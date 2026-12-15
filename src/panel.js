@@ -93,6 +93,15 @@ function createPanelProvider({ ops }) {
           post({ type: 'notice', level: 'info', message: result.message });
         });
         return;
+      case 'openTokenPage':
+        await ops.openTokenPage();
+        return;
+      case 'savePat':
+        await runAction('savePat', '保存 token', async () => {
+          const result = await ops.savePat(message.token);
+          post({ type: 'patSaved', message: result.message });
+        });
+        return;
       case 'signOut':
         await runAction('signOut', '退出登录', async () => {
           const result = await ops.signOut();
@@ -266,7 +275,14 @@ const BODY = [
   '  </div>',
   '  <div class="row">',
   '    <button id="signIn" class="secondary">登录 GitHub</button>',
+  '    <button id="usePat" class="ghost">用 Token 登录</button>',
   '    <button id="signOut" class="ghost hidden">退出登录</button>',
+  '  </div>',
+  '  <div id="patBox" class="hidden">',
+  '    <label class="field"><span>粘贴 GitHub token（已自动打开生成页，记得勾选 repo 权限）</span>',
+  '      <input id="pat" type="text" placeholder="ghp_... 或 github_pat_...">',
+  '    </label>',
+  '    <div class="row"><button id="savePat">保存 token</button></div>',
   '  </div>',
   '</section>',
   '<details id="stagedBox" open>',
@@ -305,7 +321,7 @@ const SCRIPT = `
 const api = acquireVsCodeApi();
 const byId = (id) => document.getElementById(id);
 const CONFIG_KEYS = ['owner', 'repo', 'branch', 'maxFileBytes', 'confirmBranches', 'clientId', 'proxy'];
-const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut'];
+const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut', 'usePat', 'savePat'];
 
 let state = null;
 let busy = null;
@@ -427,12 +443,14 @@ function renderState(next) {
     const source =
       auth.source === 'vscode-github'
         ? 'VS Code 内置 GitHub 认证' + (auth.label ? '（@' + auth.label + '）' : '')
-        : '设备授权 token';
+        : '已保存的 token';
     byId('authText').textContent = '已授权：' + source;
   } else {
-    byId('authText').textContent = '未授权：点「登录 GitHub」完成授权';
+    byId('authText').textContent = '未授权：点「登录 GitHub」，或用「用 Token 登录」粘贴 Personal Access Token';
   }
   byId('signIn').classList.toggle('hidden', Boolean(auth.signedIn));
+  byId('usePat').classList.toggle('hidden', Boolean(auth.signedIn));
+  if (auth.signedIn) byId('patBox').classList.add('hidden');
   byId('signOut').classList.toggle('hidden', !auth.signedIn);
 
   byId('targetText').textContent = next.target
@@ -507,6 +525,12 @@ byId('check').addEventListener('click', () => send('check'));
 byId('diff').addEventListener('click', () => send('diff', {}));
 byId('output').addEventListener('click', () => send('output'));
 byId('signIn').addEventListener('click', () => send('signIn'));
+byId('usePat').addEventListener('click', () => {
+  byId('patBox').classList.remove('hidden');
+  byId('pat').focus();
+  send('openTokenPage');
+});
+byId('savePat').addEventListener('click', () => send('savePat', { token: byId('pat').value }));
 byId('signOut').addEventListener('click', () => send('signOut'));
 byId('save').addEventListener('click', () => send('saveConfig', { config: collectConfig() }));
 
@@ -552,6 +576,11 @@ window.addEventListener('message', (event) => {
     }
     case 'notice':
       notice(message.level, message.message);
+      break;
+    case 'patSaved':
+      byId('pat').value = '';
+      byId('patBox').classList.add('hidden');
+      notice('info', message.message);
       break;
     default:
       break;

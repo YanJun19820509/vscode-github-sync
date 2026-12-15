@@ -1,4 +1,5 @@
 test/**
 scripts/**
+.vscode/**
 .gitignore
 .vscode-test/**
