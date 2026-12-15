@@ -403,6 +403,33 @@ async function commandShowDiff(arg) {
   await vscode.commands.executeCommand('vscode.diff', left, right, picked + '（远端 ↔ 本地暂存）');
 }
 
+/** 把授权状态与当前可用入口写进输出面板：未授权给步骤，已授权给命令清单 */
+async function logAuthStatus() {
+  output.appendLine('—— 授权状态 ——');
+  try {
+    const session = await auth.getToken({ context: extContext });
+    const source =
+      session.source === 'vscode-github'
+        ? 'VS Code 内置 GitHub 认证' + (session.label ? '（@' + session.label + '）' : '')
+        : '设备授权 token（保存在 SecretStorage，重启窗口后仍有效）';
+    output.appendLine('已授权：' + source);
+    output.appendLine('可用命令：');
+    output.appendLine('  GitHub 同步：同步暂存区到远端 —— 把索引区变更写成一次远端提交，成功后自动 git fetch');
+    output.appendLine('  GitHub 同步：比对本地与远端 —— 逐文件比较索引内容与远端 blob sha');
+    output.appendLine('  GitHub 同步：查看与远端的差异 —— 选文件后用 diff 视图对比远端与本地暂存');
+    output.appendLine('  GitHub 同步：退出登录（清除本机保存的 token）');
+    output.appendLine('入口：源代码管理标题栏的云上传/比对图标、状态栏「GitHub 同步」、命令面板');
+  } catch (err) {
+    output.appendLine('未授权：' + err.message);
+    output.appendLine('授权步骤：');
+    output.appendLine('  1. 命令面板执行「GitHub 同步：登录 GitHub」');
+    output.appendLine('  2. 内置 GitHub 认证不可用时自动改用设备授权，此时需要先在设置 githubSync.clientId 填入启用了 Device Flow 的 OAuth App Client ID');
+    output.appendLine('  3. 按弹窗提示打开 github.com/login/device，输入设备码并点 Authorize（scope 为 repo）');
+    output.appendLine('  4. token 会存入 SecretStorage，之后重启窗口无需重新授权');
+    output.appendLine('  若访问 GitHub 被拦截，先在 githubSync.proxy 或 VS Code http.proxy 配置代理');
+  }
+}
+
 async function commandSignIn() {
   try {
     const session = await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
@@ -418,11 +445,13 @@ async function commandSignIn() {
     });
     vscode.window.showInformationMessage('设备授权成功，token 已保存（尾号 ' + token.slice(-4) + '）');
   }
+  await logAuthStatus();
 }
 
 async function commandSignOut() {
   await auth.signOut({ context: extContext });
   vscode.window.showInformationMessage('已清除本机保存的设备授权 token；VS Code 内置 GitHub 登录请在账号菜单中退出');
+  await logAuthStatus();
 }
 
 function activate(context) {
@@ -449,6 +478,7 @@ function activate(context) {
 
   watchRepositories(context);
   output.appendLine('GitHub 同步扩展已激活');
+  logAuthStatus().catch((err) => output.appendLine('读取授权状态失败：' + err.message));
 }
 
 function deactivate() {}

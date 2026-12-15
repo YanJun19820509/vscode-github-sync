@@ -90,21 +90,28 @@ test('远端在写入前已变化时整批冲突', async () => {
   assert.ok(!runGit.calls.includes('fetch'));
 });
 
-test('二进制文件导致整批拒绝，不访问远端', async () => {
-  const runGit = fakeGit({
-    ...baseGitMap,
-    'cat-file blob :a.txt': Buffer.from([0x68, 0x00, 0x69]),
+test('二进制文件按原样写入远端', async () => {
+  const binary = Buffer.from([0x68, 0x00, 0x69]);
+  const runGit = fakeGit({ ...baseGitMap, 'cat-file -s :a.txt': '3\n', 'cat-file blob :a.txt': binary });
+  let payload;
+  const client = makeClient({
+    syncFiles: async (args) => {
+      payload = args;
+      return { commitSha: 'c1', results: [{ path: 'a.txt', status: 'success', blobSha: 'blobNew' }] };
+    },
   });
 
-  const result = await createSyncService({
-    runGit,
-    getClient: async () => {
-      throw new Error('不应访问远端');
-    },
-  }).syncStaged({ cwd: '/repo', owner: 'o', repo: 'r', branch: 'main', message: 'msg' });
+  const result = await createSyncService({ runGit, getClient: async () => client }).syncStaged({
+    cwd: '/repo',
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+  });
 
-  assert.equal(result.status, 'rejected');
-  assert.equal(result.results[0].reason, 'binary_not_supported');
+  assert.equal(result.status, 'success');
+  assert.equal(payload.files[0].contentBase64, binary.toString('base64'));
+  assert.ok(runGit.calls.includes('fetch'));
 });
 
 test('超过大小上限的文件整批拒绝', async () => {

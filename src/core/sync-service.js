@@ -4,7 +4,6 @@ const { readStagedChanges, readIndexFile, resolveBranchName } = require('./git-i
 
 const REJECTION_MESSAGES = {
   delete_not_supported: '不支持删除文件：该工具只负责写入',
-  binary_not_supported: '文件包含 NUL 字节，按二进制处理，拒绝同步',
   file_too_large: '文件超过大小上限，拒绝同步',
 };
 
@@ -13,7 +12,7 @@ const REJECTION_MESSAGES = {
  * github 客户端与 git 执行器都从外部注入，便于单测替换。
  */
 function createSyncService({ runGit, getClient, maxFileBytes, logger = () => {} }) {
-  /** 本地校验未通过（二进制、超限）或读取失败时，整批不写入并逐文件给原因 */
+  /** 本地校验未通过（超限）或读取失败时，整批不写入并逐文件给原因 */
   function blockedResult({ owner, repo, branch, files, rejections, readErrors }) {
     const hasRejection = rejections.size > 0;
     const hasReadError = readErrors.size > 0;

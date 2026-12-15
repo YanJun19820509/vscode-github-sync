@@ -70,7 +70,7 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 
 ## 代理
 
-Node 自带的 `fetch` 不读 Windows 的系统代理设置，也不读 `HTTP(S)_PROXY` 环境变量（除非启动时带 `NODE_USE_ENV_PROXY`），企业网里常常表现为「直连被重置」。本扩展因此在 `src/core/proxy-fetch.js` 里自带一条 CONNECT 隧道：先让代理开隧道，https 再在隧道上套 TLS，最后在隧道上直接写 HTTP/1.1 报文并自行解析响应（不走 `http`/`https` 模块——扩展宿主会给它们打代理补丁，补丁会接管连接、把请求变回直连）。对外暴露与 `fetch` 同形状的接口。
+Node 自带的 `fetch` 不读 Windows 的系统代理设置，也不读 `HTTP(S)_PROXY` 环境变量（除非启动时带 `NODE_USE_ENV_PROXY`），企业网里常常表现为「直连被重置」。本扩展因此在 `src/core/proxy-fetch.js` 里自带一条 CONNECT 隧道：用 `new net.Socket()` 直连代理、手写 CONNECT 报文，https 再在隧道上套 TLS，最后在隧道上直接写 HTTP/1.1 报文并自行解析响应。整条链路都不经过 `http`/`https`、`net.connect` 这些会被扩展宿主打补丁的入口——补丁会把连接接管成自己的包装层，小请求看不出问题，带大 body 的请求会被写坏，代理侧收到畸形请求后返回 HTML 400。对外暴露与 `fetch` 同形状的接口。
 
 代理地址按以下顺序取第一个非空值，改完设置即刻生效（每次命令执行时现取）：
 
@@ -90,14 +90,14 @@ Node 自带的 `fetch` 不读 Windows 的系统代理设置，也不读 `HTTP(S)
 - **冲突**：写入前用远端当前 sha 复核 `baseSha`，只要有一个文件不一致就整批不写，并逐文件返回双方 sha；用户可选择「覆盖远端」（需二次确认）后跳过复核重写
 - **删除**：暂存区的删除会在远端删除（tree 项 `sha: null`）；远端已不存在时视为「已一致」
 - **重命名**：展开为「删除旧路径 + 写入新路径」
-- **拒绝**：含 NUL 字节（二进制）、超过大小上限、索引读取失败 → 整批不写，逐文件给出原因
+- **拒绝**：超过大小上限、索引读取失败 → 整批不写，逐文件给出原因
 - **副作用**：成功后只执行 `git fetch`，不改动工作区、索引、当前分支；`git fetch` 失败不影响「已写入」的事实，仅作为警告
 - **不强制**：更新分支引用时 `force: false`，目标分支有保护规则（必需评审、线性历史）时 GitHub 会返回 422 并在提示里点名
 
 ## 已知限制
 
 - **本地与远端持续分叉**：远端会出现本地 git 不认识的提交，只能靠 `git fetch` + 人工处理
-- **只同步文本/小文件**：二进制与大文件被拒绝，不建议放开
+- **二进制可以同步**：图片等二进制文件按原始字节上传，仍受 `githubSync.maxFileBytes` 限制；「查看与远端的差异」对二进制只按 UTF-8 解码，内容会显示成乱码，仅供确认存在性
 - **请求成本**：每次同步固定 3 次调用（ref / tree / commit 读取）+ 1 次 tree 写入 + 每文件 1 次 blob 上传 + 1 次 commit + 1 次 ref 更新；比对阶段用一次 `git/trees?recursive=1` 拿全树（仓库过大被截断时退回逐文件 Contents 请求）
 - **依赖网络**：扩展宿主需能直连 `api.github.com` 与 `github.com`；若直连被端点安全软件重置，配置代理即可（见下节）
 
@@ -119,7 +119,7 @@ node scripts/make-icon.js --background "#0d1117" --out assets/icon-dark.png
 npm test    # node --test，49 个用例，不需要安装依赖
 ```
 
-测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制与超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）。
+测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制按原字节编码、超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）。
 
 ## 目录结构
 

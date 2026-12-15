@@ -59,7 +59,7 @@ async function resolveBranchName(runGit, cwd) {
 /**
  * 读取暂存区（git index）的完整变更集。
  * 内容一律取自索引区，未暂存的编辑不会混入同步内容。
- * 返回 locals（新增/修改文件的 blob sha 与 base64 内容）、rejections（二进制、超限）与 readErrors。
+ * 返回 locals（新增/修改文件的 blob sha 与 base64 内容）、rejections（超限）与 readErrors。
  */
 async function readStagedChanges(runGit, cwd, { maxFileBytes = DEFAULT_MAX_FILE_BYTES } = {}) {
   const branch = await resolveBranchName(runGit, cwd);
@@ -83,10 +83,6 @@ async function readStagedChanges(runGit, cwd, { maxFileBytes = DEFAULT_MAX_FILE_
         continue;
       }
       const buffer = await readIndexFile(runGit, cwd, file.path);
-      if (buffer.includes(0)) {
-        rejections.set(file.path, 'binary_not_supported');
-        continue;
-      }
       locals.set(file.path, { sha: gitBlobSha(buffer), contentBase64: buffer.toString('base64') });
     } catch (err) {
       if (err.code === 'git_failed' || err.code === 'git_timeout') {

@@ -45,20 +45,32 @@ function createGithubClient({
 
   async function httpError(res, url, stage) {
     let githubMessage = '';
+    let rawSnippet = '';
     let rateLimited = false;
     try {
-      const data = await res.json();
-      githubMessage = (data && data.message) || '';
+      const text = await res.text();
+      rawSnippet = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+      try {
+        const data = JSON.parse(text);
+        githubMessage = (data && data.message) || '';
+        if (data && Array.isArray(data.errors) && data.errors.length > 0) {
+          githubMessage += '：' + JSON.stringify(data.errors).slice(0, 200);
+        }
+      } catch (err) {
+        githubMessage = '';
+      }
     } catch (err) {
-      githubMessage = '';
+      rawSnippet = '';
     }
     if (res.headers && typeof res.headers.get === 'function') {
       rateLimited = res.headers.get('x-ratelimit-remaining') === '0';
     }
+    const detail = githubMessage || (rawSnippet ? '响应体 ' + rawSnippet : '响应体为空');
+    const dumpSuffix = res.debugDumpPath ? '（报文转储：' + res.debugDumpPath + '）' : '';
     return new AppError(
       'http_error',
-      'GitHub 请求失败 ' + url.replace(baseUrl, '') + '（HTTP ' + res.status + '）' + (githubMessage ? '：' + githubMessage : ''),
-      { status: res.status, githubMessage, stage, rateLimited }
+      'GitHub 请求失败 ' + url.replace(baseUrl, '') + '（HTTP ' + res.status + '）：' + detail + dumpSuffix,
+      { status: res.status, githubMessage, rawBody: rawSnippet, debugDumpPath: res.debugDumpPath, stage, rateLimited }
     );
   }
 
@@ -196,11 +208,18 @@ function createGithubClient({
         results.push({ path: file.path, status: 'success', deleted: true });
         continue;
       }
-      const blob = await getJson(repoBase(owner, repo) + '/git/blobs', {
-        method: 'POST',
-        body: { content: file.contentBase64, encoding: 'base64' },
-        stage: 'safe',
-      });
+      let blob;
+      try {
+        blob = await getJson(repoBase(owner, repo) + '/git/blobs', {
+          method: 'POST',
+          body: { content: file.contentBase64, encoding: 'base64' },
+          stage: 'safe',
+        });
+      } catch (err) {
+        const bytes = Buffer.from(String(file.contentBase64 || ''), 'base64').length;
+        err.message = '文件 ' + file.path + '（' + bytes + ' 字节，base64 ' + String(file.contentBase64 || '').length + ' 字符）上传失败：' + err.message;
+        throw err;
+      }
       entries.push({ path: file.path, mode: '100644', type: 'blob', sha: blob.sha });
       results.push({ path: file.path, status: 'success', blobSha: blob.sha });
     }

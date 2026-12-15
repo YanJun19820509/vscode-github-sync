@@ -60,17 +60,19 @@ test('readStagedChanges 从索引区读内容并算出 blob sha', async () => {
   assert.equal(staged.readErrors.size, 0);
 });
 
-test('readStagedChanges 拒绝含 NUL 字节的二进制文件', async () => {
+test('readStagedChanges 不拒绝二进制文件，按原始字节编码', async () => {
+  const binary = Buffer.from([0x68, 0x00, 0x69]);
   const runGit = fakeGit({
     'rev-parse --abbrev-ref HEAD': 'main\n',
     'diff --cached --name-status -z -M': 'A\0bin.dat\0',
     'cat-file -s :bin.dat': '3\n',
-    'cat-file blob :bin.dat': Buffer.from([0x68, 0x00, 0x69]),
+    'cat-file blob :bin.dat': binary,
   });
 
   const staged = await readStagedChanges(runGit, '/repo');
-  assert.equal(staged.rejections.get('bin.dat'), 'binary_not_supported');
-  assert.equal(staged.locals.size, 0);
+  assert.equal(staged.rejections.size, 0);
+  assert.equal(staged.locals.get('bin.dat').sha, gitBlobSha(binary));
+  assert.equal(staged.locals.get('bin.dat').contentBase64, binary.toString('base64'));
 });
 
 test('readStagedChanges 在超过大小上限时不读内容', async () => {

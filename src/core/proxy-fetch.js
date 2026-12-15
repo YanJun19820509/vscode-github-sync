@@ -1,5 +1,8 @@
-const http = require('node:http');
-const https = require('node:https');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
 const tls = require('node:tls');
 const { AppError } = require('./errors');
 
@@ -92,64 +95,127 @@ function proxyRejectedMessage(statusCode, proxy) {
   return '代理拒绝建立隧道（HTTP ' + statusCode + '，' + at + '）';
 }
 
-/** 用 CONNECT 让代理开一条到目标主机的隧道，返回裸 socket */
-function openTunnel(proxy, hostname, port, { signal, timeoutMs }) {
+/**
+ * 裸 TCP 连接。
+ * 用 `new net.Socket()` + `socket.connect()` 而不是 `net.connect()`：
+ * 宿主会替换 `net.connect`/`net.createConnection` 来接管网络，绕开这两个入口才拿得到真正的 socket。
+ */
+function connectSocket({ hostname, port, timeoutMs, signal }) {
   return new Promise((resolve, reject) => {
-    const authority = hostname + ':' + port;
-    const headers = { Host: authority };
-    if (proxy.auth) headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(proxy.auth).toString('base64');
-
-    const transport = proxy.protocol === 'https:' ? https : http;
-    const req = transport.request({
-      host: proxy.hostname,
-      port: proxy.port,
-      method: 'CONNECT',
-      path: authority,
-      headers,
-    });
-
+    const socket = new net.Socket();
     let done = false;
-    const fail = (err) => {
+
+    const fail = (message) => {
       if (done) return;
       done = true;
       cleanup();
-      req.destroy();
-      reject(err);
+      socket.destroy();
+      reject(new AppError('network', message, { network: true }));
     };
-    const onAbort = () => fail(new AppError('cancelled', '已取消请求'));
-    const timer = setTimeout(
-      () => fail(new AppError('network', '连接代理超时（' + proxy.hostname + ':' + proxy.port + '）', { network: true })),
-      timeoutMs
-    );
+    const onAbort = () => fail('已取消请求');
     function cleanup() {
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
+      socket.removeListener('error', onError);
+    }
+
+    const timer = setTimeout(() => fail('连接代理超时（' + hostname + ':' + port + '）'), timeoutMs);
+    function onError(err) {
+      fail('无法连接代理 ' + hostname + ':' + port + '：' + err.message);
     }
 
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    req.once('error', (err) =>
-      fail(
-        new AppError('network', '无法连接代理 ' + proxy.hostname + ':' + proxy.port + '：' + err.message, {
-          network: true,
-        })
-      )
+    socket.once('error', onError);
+    socket.once('connect', () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(socket);
+    });
+    socket.connect({ host: hostname, port });
+  });
+}
+
+/** 在已连通的 socket 上手写 CONNECT 报文，等代理回 200 后把这条连接交给上层 */
+function negotiateConnect(socket, proxy, hostname, port, { signal, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const authority = hostname + ':' + port;
+    const lines = ['CONNECT ' + authority + ' HTTP/1.1', 'Host: ' + authority, 'User-Agent: github-sync-vscode'];
+    if (proxy.auth) lines.push('Proxy-Authorization: Basic ' + Buffer.from(proxy.auth).toString('base64'));
+
+    let buffer = Buffer.alloc(0);
+    let done = false;
+
+    const fail = (message) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      socket.destroy();
+      reject(new AppError('network', message, { network: true }));
+    };
+    const onAbort = () => fail('已取消请求');
+    function cleanup() {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      socket.removeListener('data', onData);
+      socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+    }
+
+    const timer = setTimeout(
+      () => fail('连接代理超时（' + proxy.hostname + ':' + proxy.port + '）'),
+      timeoutMs
     );
-    req.once('connect', (res, socket) => {
-      if (done) {
-        socket.destroy();
+    function onData(chunk) {
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end === -1) return;
+      const statusLine = buffer.slice(0, end).toString('latin1').split('\r\n')[0];
+      const status = /^HTTP\/1\.[01] (\d{3})/.exec(statusLine);
+      if (!status) {
+        fail('无法解析代理响应状态行：' + statusLine);
+        return;
+      }
+      const statusCode = Number(status[1]);
+      if (statusCode !== 200) {
+        fail(proxyRejectedMessage(statusCode, proxy));
         return;
       }
       done = true;
       cleanup();
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        reject(new AppError('network', proxyRejectedMessage(res.statusCode, proxy), { network: true }));
-        return;
-      }
+      const rest = buffer.slice(end + 4);
+      if (rest.length > 0) socket.unshift(rest);
       resolve(socket);
-    });
-    req.end();
+    }
+    function onError(err) {
+      fail('连接代理 ' + proxy.hostname + ':' + proxy.port + ' 失败：' + err.message);
+    }
+    function onClose() {
+      fail('代理在建立隧道前关闭了连接');
+    }
+
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    socket.on('data', onData);
+    socket.once('error', onError);
+    socket.once('close', onClose);
+    socket.write(lines.join('\r\n') + '\r\n\r\n');
   });
+}
+
+/** 用 CONNECT 让代理开一条到目标主机的隧道，返回裸 socket */
+async function openTunnel(proxy, hostname, port, { signal, timeoutMs }) {
+  const raw = await connectSocket({ hostname: proxy.hostname, port: proxy.port, timeoutMs, signal });
+  let socket = raw;
+  try {
+    if (proxy.protocol === 'https:') {
+      socket = await startTls(raw, proxy.hostname, { signal, timeoutMs });
+    }
+    return await negotiateConnect(socket, proxy, hostname, port, { signal, timeoutMs });
+  } catch (err) {
+    socket.destroy();
+    if (socket !== raw) raw.destroy();
+    throw err;
+  }
 }
 
 /** 组装 fetch 风格的响应对象 */
@@ -162,6 +228,7 @@ function toFetchResponse(statusCode, statusMessage, headers, body) {
     text: async () => body.toString('utf8'),
     json: async () => JSON.parse(body.toString('utf8')),
     arrayBuffer: async () => body,
+    rawBody: body,
   };
 }
 
@@ -221,7 +288,54 @@ function decodeChunked(buffer) {
  * 不走 http/https 模块：扩展宿主会给这些模块打代理补丁，补丁会接管连接，
  * 让请求绕开隧道变成直连（企业网里就是 ECONNRESET）。
  */
-function sendOverTunnel(socket, { target, init, signal, timeoutMs }) {
+/**
+ * 分片写入请求报文。
+ * 在扩展宿主里一次性 write 大 buffer 有尾部丢失的风险（小请求正常、>16KB 的 body 会被 GitHub
+ * 判成畸形请求并返回 HTML 400），因此按 4KB 一片写、必要时等 drain，确保线上的字节数与
+ * Content-Length 一致。
+ */
+function writePayload(socket, payload) {
+  const CHUNK = 4096;
+  let offset = 0;
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('连接在写完请求前被关闭'));
+    };
+    function cleanup() {
+      socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+      socket.removeListener('drain', step);
+    }
+    function step() {
+      try {
+        while (offset < payload.length) {
+          const slice = payload.slice(offset, offset + CHUNK);
+          offset += slice.length;
+          if (!socket.write(slice)) {
+            socket.once('drain', step);
+            return;
+          }
+        }
+      } catch (err) {
+        cleanup();
+        reject(err);
+        return;
+      }
+      cleanup();
+      resolve();
+    }
+    socket.on('error', onError);
+    socket.on('close', onClose);
+    step();
+  });
+}
+
+function sendOverTunnel(socket, { target, payload, signal, timeoutMs }) {
   return new Promise((resolve, reject) => {
     let buffer = Buffer.alloc(0);
     let head = null;
@@ -293,8 +407,44 @@ function sendOverTunnel(socket, { target, init, signal, timeoutMs }) {
     socket.once('close', onEnd);
     socket.once('error', onError);
 
-    socket.write(buildRequestPayload({ target, init }));
+    writePayload(socket, payload).catch((err) =>
+      settle(new AppError('network', '写入请求失败：' + err.message, { network: true }))
+    );
   });
+}
+
+/** 4xx/5xx 时把请求与响应落到临时文件，便于在宿主里排查报文层问题 */
+function dumpFailure({ proxy, target, init, payload, res }) {
+  try {
+    const dir = path.join(os.tmpdir(), 'github-sync-dump');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.txt');
+    const sep = payload.indexOf('\r\n\r\n');
+    const head = payload
+      .slice(0, sep === -1 ? payload.length : sep)
+      .toString('latin1')
+      .replace(/^authorization:.*$/gim, 'Authorization: <redacted>');
+    const body = sep === -1 ? Buffer.alloc(0) : payload.slice(sep + 4);
+    const lines = [
+      'request: ' + String(init.method || 'GET').toUpperCase() + ' ' + String(target),
+      'proxy: ' + proxy.protocol + '//' + proxy.hostname + ':' + proxy.port,
+      'payloadBytes: ' + payload.length,
+      'headBytes: ' + (sep === -1 ? payload.length : sep + 4),
+      'bodyBytes: ' + body.length,
+      'declaredContentLength: ' + String((init.headers && init.headers['Content-Length']) || ''),
+      'bodySha256: ' + crypto.createHash('sha256').update(body).digest('hex'),
+      'bodyHead: ' + body.slice(0, 100).toString('latin1'),
+      'bodyTail: ' + body.slice(Math.max(0, body.length - 100)).toString('latin1'),
+      '--- request head ---',
+      head,
+      '--- response ' + res.status + ' ' + String((res.headers && res.headers.get('content-type')) || '') + ' ---',
+      String(res.rawBody ? res.rawBody.toString('utf8') : '').slice(0, 4000),
+    ];
+    fs.writeFileSync(file, lines.join('\n'), 'utf8');
+    return file;
+  } catch (err) {
+    return '';
+  }
 }
 
 /** 走代理完成一次请求：CONNECT 建隧道 → 必要时套 TLS → 发请求 */
@@ -306,11 +456,17 @@ async function fetchThroughProxy(proxy, url, init, { timeoutMs, tlsOptions }) {
 
   if (signal && signal.aborted) throw new AppError('cancelled', '已取消请求');
 
+  const payload = buildRequestPayload({ target, init });
   const tunnel = await openTunnel(proxy, target.hostname, targetPort, { signal, timeoutMs });
   let socket = tunnel;
   try {
     if (isHttps) socket = await startTls(tunnel, target.hostname, { signal, timeoutMs, tlsOptions });
-    return await sendOverTunnel(socket, { target, init, signal, timeoutMs });
+    const res = await sendOverTunnel(socket, { target, payload, signal, timeoutMs });
+    if (res.status >= 400) {
+      const dump = dumpFailure({ proxy, target, init, payload, res });
+      if (dump) res.debugDumpPath = dump;
+    }
+    return res;
   } finally {
     // 隧道是一次性的（Connection: close），收尾时连同底下的 TCP 一起关掉，避免把连接留给代理
     if (socket !== tunnel) socket.destroy();
