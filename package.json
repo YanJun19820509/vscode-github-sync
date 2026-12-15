@@ -1,0 +1,123 @@
+{
+  "name": "github-sync-vscode",
+  "displayName": "GitHub 同步",
+  "description": "把暂存区的一次性变更以单个提交写入 GitHub 远端分支，不走 git push 上传通道",
+  "version": "0.1.0",
+  "publisher": "local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YanJun19820509/vscode-github-sync.git"
+  },
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "icon": "assets/icon.png",
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "icon": "node scripts/make-icon.js"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "githubSync.syncStaged",
+        "title": "同步暂存区到远端",
+        "category": "GitHub 同步",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "githubSync.checkStatus",
+        "title": "比对本地与远端",
+        "category": "GitHub 同步",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "githubSync.showDiff",
+        "title": "查看与远端的差异",
+        "category": "GitHub 同步"
+      },
+      {
+        "command": "githubSync.signIn",
+        "title": "登录 GitHub",
+        "category": "GitHub 同步"
+      },
+      {
+        "command": "githubSync.signOut",
+        "title": "退出登录（清除本机保存的 token）",
+        "category": "GitHub 同步"
+      },
+      {
+        "command": "githubSync.showOutput",
+        "title": "显示输出日志",
+        "category": "GitHub 同步"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "githubSync.syncStaged",
+          "when": "scmProvider == git",
+          "group": "navigation@1"
+        },
+        {
+          "command": "githubSync.checkStatus",
+          "when": "scmProvider == git",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "GitHub 同步",
+      "properties": {
+        "githubSync.owner": {
+          "type": "string",
+          "default": "",
+          "description": "仓库所属账号或组织；留空则从 origin 远端地址解析"
+        },
+        "githubSync.repo": {
+          "type": "string",
+          "default": "",
+          "description": "仓库名；留空则从 origin 远端地址解析"
+        },
+        "githubSync.branch": {
+          "type": "string",
+          "default": "",
+          "description": "写入的远端分支；留空则使用当前本地分支"
+        },
+        "githubSync.maxFileBytes": {
+          "type": "number",
+          "default": 1048576,
+          "description": "单文件大小上限，超过则整批拒绝同步"
+        },
+        "githubSync.confirmBranches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "main",
+            "master"
+          ],
+          "description": "写入这些分支前弹窗二次确认"
+        },
+        "githubSync.clientId": {
+          "type": "string",
+          "default": "",
+          "description": "自建 OAuth App 的 Client ID（需启用 Device Flow）；仅在 VS Code 内置 GitHub 认证不可用时使用"
+        },
+        "githubSync.proxy": {
+          "type": "string",
+          "default": "",
+          "description": "HTTP 代理地址，如 http://192.168.10.230:80；留空则依次取 VS Code 的 http.proxy、环境变量 HTTPS_PROXY/HTTP_PROXY、git 的 http.proxy"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,147 @@
+# GitHub 同步
+
+在 VS Code 里把**暂存区的一次性变更**以**单个提交**写入 GitHub 远端分支，不经过 `git push` 上传通道。
+
+![icon](assets/icon.png)
+
+## 解决什么问题
+
+部分企业端点安全系统会拦截 `git push`（`git fetch` 正常），但放行对 `api.github.com` 的 HTTPS 访问。本扩展因此把「本地 → 远端」的同步改为：读本地索引内容 → 走 GitHub REST + Git Data API 组织一次原子提交 → 更新分支引用。本地 git 仓库完全不动。
+
+这套做法继承自同工作区的浏览器版本：
+
+| 浏览器版 | 本扩展 |
+| --- | --- |
+| 浏览器扩展持 token 调 API | 扩展宿主（Node）直接调 API |
+| 本地 MCP 进程读索引、算 blob sha | 同进程内函数调用 |
+| 127.0.0.1 WebSocket + 配对常量 + 心跳保活 + 15s 超时 | 全部删除 |
+| `chrome.storage.local` 存 token | `SecretStorage`（系统凭据加密） |
+| 授权页 HTML | 命令 + 弹窗 / 输入框 |
+
+## 安装
+
+开发调试：
+
+```bash
+# 用 VS Code 打开本目录，按 F5 启动「扩展开发宿主」
+```
+
+打包安装：
+
+```bash
+npx @vscode/vsce package
+code --install-extension github-sync-vscode-0.1.0.vsix
+```
+
+要求 VS Code ≥ 1.85（扩展宿主自带 Node 18，提供全局 `fetch`）。工程零依赖，不需要 `npm install`，也没有构建步骤。
+
+## 首次配置
+
+1. 命令面板执行 **GitHub 同步：登录 GitHub**
+   - 优先走 VS Code 内置 GitHub 认证（免注册 OAuth App）
+   - 内置认证不可用时自动退回设备授权：设置 `githubSync.clientId` 为启用了 Device Flow 的 OAuth App Client ID，再执行一次即可
+2. 一般情况下无需配置仓库信息：`owner` / `repo` 会从 `origin` 远端地址解析，`branch` 取当前本地分支
+3. 在多仓库工作区、或 origin 不是目标仓库时，显式设置 `githubSync.owner` / `githubSync.repo` / `githubSync.branch`
+
+## 命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `GitHub 同步：同步暂存区到远端` | 把索引区变更写成一次远端提交；成功后执行 `git fetch` |
+| `GitHub 同步：比对本地与远端` | 逐文件比较索引内容与远端 blob sha，结果打印到输出面板 |
+| `GitHub 同步：查看与远端的差异` | 选择文件后用 `vscode.diff` 对比「远端 ↔ 本地暂存」 |
+| `GitHub 同步：登录 GitHub` | 内置 GitHub 认证，失败退回设备授权 |
+| `GitHub 同步：退出登录（清除本机保存的 token）` | 清除本扩展保存的设备授权 token |
+| `GitHub 同步：显示输出日志` | 打开输出面板 |
+
+另外：源代码管理（SCM）标题栏有「同步」和「比对」两个按钮；状态栏会显示 `待同步 N`，点击即触发同步。
+
+## 配置项
+
+| 配置 | 默认值 | 说明 |
+| --- | --- | --- |
+| `githubSync.owner` | `""` | 账号或组织；留空从 origin 解析 |
+| `githubSync.repo` | `""` | 仓库名；留空从 origin 解析 |
+| `githubSync.branch` | `""` | 目标远端分支；留空用当前本地分支 |
+| `githubSync.maxFileBytes` | `1048576` | 单文件大小上限，超过则整批拒绝 |
+| `githubSync.confirmBranches` | `["main","master"]` | 写入这些分支前弹窗二次确认 |
+| `githubSync.clientId` | `""` | 自建 OAuth App 的 Client ID（需开启 Device Flow） |
+| `githubSync.proxy` | `""` | HTTP 代理地址，如 `http://192.168.10.230:80`；留空则依次取 VS Code 的 `http.proxy`、环境变量 `HTTPS_PROXY`/`HTTP_PROXY`、git 的 `http.proxy` |
+
+## 代理
+
+Node 自带的 `fetch` 不读 Windows 的系统代理设置，也不读 `HTTP(S)_PROXY` 环境变量（除非启动时带 `NODE_USE_ENV_PROXY`），企业网里常常表现为「直连被重置」。本扩展因此在 `src/core/proxy-fetch.js` 里自带一条 CONNECT 隧道：先让代理开隧道，https 再在隧道上套 TLS，最后在隧道上直接写 HTTP/1.1 报文并自行解析响应（不走 `http`/`https` 模块——扩展宿主会给它们打代理补丁，补丁会接管连接、把请求变回直连）。对外暴露与 `fetch` 同形状的接口。
+
+代理地址按以下顺序取第一个非空值，改完设置即刻生效（每次命令执行时现取）：
+
+1. `githubSync.proxy`
+2. VS Code 的 `http.proxy`
+3. 环境变量 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
+4. 当前仓库的 `git config --get http.proxy`（跟 git 用同一个出口，通常无需额外配置）
+
+都为空就直连。支持 `http://` 与 `https://` 代理，需要认证时写成 `http://user:pass@host:port`。命中代理时输出面板会打印一行 `网络通道：经代理 ...`。
+
+隧道是一请求一连接（`Connection: close`），不复用连接；每次同步多一次 CONNECT 开销，换来的是不必处理连接池失效与代理空闲超时。
+
+## 同步语义
+
+- **内容来源**：一律取自 git 索引区（`git cat-file :path`），未暂存的编辑不会进入远端
+- **原子性**：整批走 `blob → tree(base_tree) → commit → PATCH ref`，只产生一个远端提交；任何一步失败都不会留下半成品
+- **冲突**：写入前用远端当前 sha 复核 `baseSha`，只要有一个文件不一致就整批不写，并逐文件返回双方 sha；用户可选择「覆盖远端」（需二次确认）后跳过复核重写
+- **删除**：暂存区的删除会在远端删除（tree 项 `sha: null`）；远端已不存在时视为「已一致」
+- **重命名**：展开为「删除旧路径 + 写入新路径」
+- **拒绝**：含 NUL 字节（二进制）、超过大小上限、索引读取失败 → 整批不写，逐文件给出原因
+- **副作用**：成功后只执行 `git fetch`，不改动工作区、索引、当前分支；`git fetch` 失败不影响「已写入」的事实，仅作为警告
+- **不强制**：更新分支引用时 `force: false`，目标分支有保护规则（必需评审、线性历史）时 GitHub 会返回 422 并在提示里点名
+
+## 已知限制
+
+- **本地与远端持续分叉**：远端会出现本地 git 不认识的提交，只能靠 `git fetch` + 人工处理
+- **只同步文本/小文件**：二进制与大文件被拒绝，不建议放开
+- **请求成本**：每次同步固定 3 次调用（ref / tree / commit 读取）+ 1 次 tree 写入 + 每文件 1 次 blob 上传 + 1 次 commit + 1 次 ref 更新；比对阶段用一次 `git/trees?recursive=1` 拿全树（仓库过大被截断时退回逐文件 Contents 请求）
+- **依赖网络**：扩展宿主需能直连 `api.github.com` 与 `github.com`；若直连被端点安全软件重置，配置代理即可（见下节）
+
+## 图标
+
+图标是脚本生成的手搓 PNG（无第三方依赖）：圆角底板 + 白色云朵 + 背景色镂空的上箭头。
+
+```bash
+npm run icon                                                # 默认背景色 #24292f
+node scripts/make-icon.js --background "#1f6feb"            # 换背景色重新生成
+node scripts/make-icon.js --background "#0d1117" --out assets/icon-dark.png
+```
+
+生成逻辑在 [scripts/make-icon.js](scripts/make-icon.js)：4 倍超采样后 4×4 盒式降采样得到抗锯齿边缘，PNG 由 `node:zlib` 直接编码。
+
+## 开发
+
+```bash
+npm test    # node --test，49 个用例，不需要安装依赖
+```
+
+测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制与超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）。
+
+## 目录结构
+
+```
+src/
+  extension.js          激活入口：命令、状态栏、输出面板、差异对比、冲突交互
+  auth.js               凭据获取：内置 GitHub 认证 → 设备授权兜底（SecretStorage）
+  device-flow.js        设备授权轮询（可 AbortSignal 取消）
+  core/                 不依赖 vscode，可单独单测
+    git-index.js        读索引区变更、解析 --name-status、分支名解析
+    git-runner.js       git 子进程封装（超时、错误码归一）
+    blob-sha.js         git blob sha
+    remote-url.js       origin 地址 → owner/repo
+    classify-error.js   错误分类与是否可重试
+    github-client.js    REST + Git Data API，含重试与 stage 语义
+    proxy-fetch.js      CONNECT 隧道实现，对外给一个 fetch 兼容接口
+    sync-service.js     编排：校验 → 查 sha → 原子提交 → git fetch
+  core/errors.js        统一错误类型
+scripts/make-icon.js    图标生成
+test/                   node:test 用例
+```
+
+## License
+
+MIT
