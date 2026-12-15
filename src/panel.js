@@ -305,7 +305,7 @@ const BODY = [
   '    <label class="field"><span>branch（留空用当前本地分支）</span><input id="cfg-branch" type="text"></label>',
   '    <label class="field"><span>单文件大小上限（字节）</span><input id="cfg-maxFileBytes" type="number" min="1"></label>',
   '    <label class="field"><span>需二次确认的分支（逗号分隔）</span><input id="cfg-confirmBranches" type="text"></label>',
-  '    <label class="field"><span>OAuth App Client ID（设备授权用）</span><input id="cfg-clientId" type="text"></label>',
+  '    <label class="field"><span>OAuth App Client ID（留空用内置默认）</span><input id="cfg-clientId" type="text"></label>',
   '    <label class="field"><span>代理地址（留空自动取 http.proxy / 环境变量 / git）</span><input id="cfg-proxy" type="text"></label>',
   '    <div class="row"><button id="save">保存配置</button></div>',
   '    <div id="configMsg" class="small muted"></div>',

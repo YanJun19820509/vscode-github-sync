@@ -574,7 +574,7 @@ async function logAuthStatus() {
     log.appendLine('未授权：' + err.message);
     log.appendLine('授权步骤（两种方式任选其一）：');
     log.appendLine('  方式一 设备授权：在侧边栏控制面板点「登录 GitHub」（或命令面板执行「GitHub 同步：登录 GitHub」）');
-    log.appendLine('    需要先在面板或设置里填入启用了 Device Flow 的 OAuth App Client ID');
+    log.appendLine('    已内置默认 OAuth App Client ID，无需配置；想换用自己的 OAuth App 可设置 githubSync.clientId');
     log.appendLine('    授权页会自动打开、设备码会自动复制到剪贴板，在网页上粘贴并点 Authorize（scope 为 repo）即可');
     log.appendLine('  方式二 Personal Access Token：在面板点「用 Token 登录」自动打开 github.com/settings/tokens，生成后粘贴回面板保存');
     log.appendLine('  token 会存入 SecretStorage，之后重启窗口无需重新授权');

@@ -29,9 +29,11 @@
 打包安装：
 
 ```bash
-npx @vscode/vsce package
-code --install-extension github-sync-vscode-0.1.0.vsix
+npm run package
+code --install-extension github-sync-vscode-1.0.0.vsix
 ```
+
+输出文件名取自 `package.json` 的 `version`，安装时换成实际生成的版本号即可。
 
 要求 VS Code ≥ 1.85（扩展宿主自带 Node 18，提供全局 `fetch`）。工程零依赖，不需要 `npm install`，也没有构建步骤。
 
@@ -40,7 +42,7 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 1. 点活动栏的 **GitHub 同步** 图标打开控制面板（或命令面板执行 **GitHub 同步：打开控制面板**）
 2. 在面板点 **登录 GitHub**
    - 优先走 VS Code 内置 GitHub 认证（免注册 OAuth App）
-   - 内置认证不可用时自动退回设备授权：在面板「配置」里填 `OAuth App Client ID`（需启用 Device Flow），再点一次即可。设备码会自动复制到系统剪贴板、授权页会自动打开，只需在网页上粘贴设备码并点 Authorize
+   - 内置认证不可用时自动退回设备授权，扩展已内置默认 OAuth App Client ID，无需任何配置。设备码会自动复制到系统剪贴板、授权页会自动打开，只需在网页上粘贴设备码并点 Authorize
    - 不想走设备授权时，点 **用 Token 登录**：自动打开 `github.com/settings/tokens`，生成 token（勾选 `repo`）后粘贴回面板保存
 3. 一般情况下无需配置仓库信息：`owner` / `repo` 会从 `origin` 远端地址解析，`branch` 取当前本地分支；面板顶部会显示解析结果
 4. 在多仓库工作区、或 origin 不是目标仓库时，在面板「配置」里显式填写 `owner` / `repo` / `branch`
@@ -87,7 +89,7 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 | `githubSync.branch` | `""` | 目标远端分支；留空用当前本地分支 |
 | `githubSync.maxFileBytes` | `1048576` | 单文件大小上限，超过则整批拒绝 |
 | `githubSync.confirmBranches` | `["main","master"]` | 写入这些分支前弹窗二次确认 |
-| `githubSync.clientId` | `""` | 自建 OAuth App 的 Client ID（需开启 Device Flow） |
+| `githubSync.clientId` | `""` | 自建 OAuth App 的 Client ID（需开启 Device Flow）；留空用内置默认值，一般无需修改 |
 | `githubSync.proxy` | `""` | HTTP 代理地址，如 `http://192.168.10.230:80`；留空则依次取 VS Code 的 `http.proxy`、环境变量 `HTTPS_PROXY`/`HTTP_PROXY`、git 的 `http.proxy` |
 
 ## 代理

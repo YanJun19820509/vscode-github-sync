@@ -5,6 +5,8 @@ const { requestDeviceCode, waitForToken } = require('./device-flow');
 // 设备授权与手动粘贴的 token 共用同一个存储位，getToken 只需读一次
 const TOKEN_KEY = 'githubSync.deviceFlowToken';
 const TOKEN_PAGE_URL = 'https://github.com/settings/tokens';
+// OAuth App 的 client_id 在 Device Flow 中不是机密，内置一份默认值，设置 githubSync.clientId 可覆盖
+const DEFAULT_CLIENT_ID = 'Ov23lie18E979TX70gwg';
 const MANUAL_TOKEN_PATTERN = /^(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})$/;
 
 /**
@@ -51,13 +53,7 @@ async function openInBrowser(url, output) {
  * 自动化只省去手动点击，用户仍需在网页上点 Authorize；点通知里的「取消授权」可中止轮询。
  */
 async function signInWithDeviceFlow({ context, clientId, fetchImpl = globalThis.fetch, output }) {
-  const id = (clientId || '').trim();
-  if (!id) {
-    throw new AppError(
-      'missing_client_id',
-      '未配置 OAuth App 的 Client ID：请在设置 githubSync.clientId 中填入启用了 Device Flow 的 OAuth App Client ID'
-    );
-  }
+  const id = (clientId || '').trim() || DEFAULT_CLIENT_ID;
 
   const device = await requestDeviceCode(id, { fetchImpl });
   const minutes = Math.max(1, Math.round((Number(device.expires_in) || 900) / 60));

@@ -10,8 +10,8 @@ const ERROR_HINTS = {
   expired_token: '设备码已过期，请重新发起设备授权。',
   access_denied: '你在 GitHub 上拒绝了授权，请重新发起并点击 Authorize。',
   device_flow_disabled: '这个 OAuth App 未启用 Device Flow，请在 OAuth App 设置中开启后重试。',
-  incorrect_client_credentials: 'Client ID 无效，请检查设置 githubSync.clientId。',
-  'Not Found': 'Client ID 无效：GitHub 找不到这个 OAuth App，请检查设置 githubSync.clientId。',
+  incorrect_client_credentials: 'Client ID 无效：检查设置 githubSync.clientId（留空则用内置默认值），或确认该 OAuth App 已启用 Device Flow。',
+  'Not Found': 'Client ID 无效：GitHub 找不到这个 OAuth App，检查设置 githubSync.clientId 或改用内置默认值。',
   network: '网络请求失败，请检查网络或稍后重试。',
 };
 

@@ -135,7 +135,7 @@
         "githubSync.clientId": {
           "type": "string",
           "default": "",
-          "description": "自建 OAuth App 的 Client ID（需启用 Device Flow）；仅在 VS Code 内置 GitHub 认证不可用时使用"
+          "description": "自建 OAuth App 的 Client ID（需启用 Device Flow）；留空则使用扩展内置的默认 Client ID"
         },
         "githubSync.proxy": {
           "type": "string",
