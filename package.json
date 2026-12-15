@@ -30,7 +30,7 @@
         {
           "id": "githubSync",
           "title": "GitHub 同步",
-          "icon": "assets/icon.png"
+          "icon": "assets/icon.svg"
         }
       ]
     },
