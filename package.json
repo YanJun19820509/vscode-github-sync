@@ -25,7 +25,31 @@
     "icon": "node scripts/make-icon.js"
   },
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "githubSync",
+          "title": "GitHub 同步",
+          "icon": "assets/icon.png"
+        }
+      ]
+    },
+    "views": {
+      "githubSync": [
+        {
+          "id": "githubSync.panel",
+          "type": "webview",
+          "name": "控制面板"
+        }
+      ]
+    },
     "commands": [
+      {
+        "command": "githubSync.openPanel",
+        "title": "打开控制面板",
+        "category": "GitHub 同步",
+        "icon": "$(settings-gear)"
+      },
       {
         "command": "githubSync.syncStaged",
         "title": "同步暂存区到远端",

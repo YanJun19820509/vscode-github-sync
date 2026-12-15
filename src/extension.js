@@ -1,23 +1,41 @@
 const vscode = require('vscode');
 const { AppError } = require('./core/errors');
 const { runGit } = require('./core/git-runner');
-const { readStagedChanges, readIndexFile } = require('./core/git-index');
+const { readStagedChanges, readIndexFile, parseNameStatus } = require('./core/git-index');
 const { parseOwnerRepo } = require('./core/remote-url');
 const { classifyError } = require('./core/classify-error');
 const { createGithubClient } = require('./core/github-client');
 const { createFetch, resolveProxy } = require('./core/proxy-fetch');
 const { createSyncService } = require('./core/sync-service');
+const { toPanelConfig, normalizeConfig } = require('./core/panel-config');
+const { createPanelProvider } = require('./panel');
 const auth = require('./auth');
 
 const CONTENT_SCHEME = 'github-sync';
 // 内存差异文档最多保留的份数，避免连续对比大文件时一直占内存
 const MAX_DOCS = 40;
+const PANEL_VIEW_ID = 'githubSync.panel';
 
 let output;
 let statusBar;
 let extContext;
 let provider;
+let panel;
 let inFlight = false;
+let broadcastTimer = null;
+
+const logListeners = new Set();
+
+/** 日志同时写输出通道并广播给控制面板；面板未打开时订阅者为空，不影响日志 */
+const log = {
+  appendLine(line) {
+    output.appendLine(line);
+    for (const listener of logListeners) listener(line);
+  },
+  show(preserveFocus) {
+    output.show(preserveFocus);
+  },
+};
 
 function config() {
   return vscode.workspace.getConfiguration('githubSync');
@@ -78,7 +96,7 @@ function resolveTarget(repo) {
     if (!parsed) {
       throw new AppError(
         'missing_target',
-        '无法确定仓库：请在设置中填写 githubSync.owner 与 githubSync.repo（当前 origin 地址无法解析）'
+        '无法确定仓库：请在控制面板或设置中填写 githubSync.owner 与 githubSync.repo（当前 origin 地址无法解析）'
       );
     }
     owner = owner || parsed.owner;
@@ -89,7 +107,7 @@ function resolveTarget(repo) {
   const branchSetting = (cfg.get('branch') || '').trim();
   const branch = branchSetting || (head && head.name) || '';
   if (!branch) {
-    throw new AppError('detached_head', '当前处于游离 HEAD，请在设置 githubSync.branch 中显式指定分支');
+    throw new AppError('detached_head', '当前处于游离 HEAD，请在控制面板或设置 githubSync.branch 中显式指定分支');
   }
 
   return { owner, repo: repoName, branch, cwd: repo.rootUri.fsPath };
@@ -121,13 +139,13 @@ async function resolveProxyUrl() {
 /** 每次命令执行时现取代理配置，改完设置不必重载窗口 */
 async function createNetworkFetch() {
   const proxy = await resolveProxyUrl();
-  if (proxy) output.appendLine('网络通道：经代理 ' + proxy);
+  if (proxy) log.appendLine('网络通道：经代理 ' + proxy);
   return createFetch({ proxy });
 }
 
 async function createClient() {
   const session = await auth.getToken({ context: extContext });
-  output.appendLine(
+  log.appendLine(
     'GitHub 凭据来源：' + (session.source === 'vscode-github' ? 'VS Code 内置 GitHub 认证' : '设备授权 token')
   );
   return createGithubClient({ token: session.token, fetchImpl: await createNetworkFetch() });
@@ -138,7 +156,7 @@ function createService() {
     runGit,
     getClient: createClient,
     maxFileBytes: config().get('maxFileBytes'),
-    logger: (message) => output.appendLine(message),
+    logger: (message) => log.appendLine(message),
   });
 }
 
@@ -163,28 +181,47 @@ function refreshStatusBar(repo) {
   setStatusBar('$(cloud) GitHub 同步', '暂存区没有待同步的变化');
 }
 
+/** 面板读状态会拉起 git 子进程，短时间内多次变化合并成一次刷新 */
+function broadcastState() {
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    if (panel) panel.refresh();
+  }, 200);
+}
+
 function watchRepositories(context) {
   const api = getGitApi();
   if (!api) {
-    output.appendLine('未找到内置 Git 扩展，状态栏不会显示待同步数量');
+    log.appendLine('未找到内置 Git 扩展，状态栏不会显示待同步数量');
     return;
   }
   const watch = (repo) => {
-    context.subscriptions.push(repo.state.onDidChange(() => refreshStatusBar(repo)));
+    context.subscriptions.push(
+      repo.state.onDidChange(() => {
+        refreshStatusBar(repo);
+        broadcastState();
+      })
+    );
     refreshStatusBar(repo);
   };
   api.repositories.forEach(watch);
-  context.subscriptions.push(api.onDidOpenRepository(watch));
+  context.subscriptions.push(
+    api.onDidOpenRepository((repo) => {
+      watch(repo);
+      broadcastState();
+    })
+  );
 }
 
 function reportError(err) {
   const info = classifyError(err);
-  output.appendLine('失败 [' + info.code + '] ' + info.message + (info.githubMessage ? '：' + info.githubMessage : ''));
-  if (err && err.stack) output.appendLine(err.stack);
+  log.appendLine('失败 [' + info.code + '] ' + info.message + (info.githubMessage ? '：' + info.githubMessage : ''));
+  if (err && err.stack) log.appendLine(err.stack);
   vscode.window
     .showErrorMessage(info.message + '。' + (info.suggestion || ''), '查看输出')
     .then((picked) => {
-      if (picked === '查看输出') output.show(true);
+      if (picked === '查看输出') log.show(true);
     });
 }
 
@@ -199,54 +236,12 @@ function command(handler) {
   };
 }
 
-function reportResult(result) {
-  if (result.status === 'empty') {
-    output.appendLine(result.message);
-    vscode.window.showInformationMessage(result.message);
-    return;
-  }
-
-  if (result.status === 'rejected' || result.status === 'error') {
-    output.appendLine('整批未写入：' + result.message);
-    for (const item of result.results) {
-      if (item.status === 'skipped') continue;
-      output.appendLine('  ' + item.path + ' | ' + item.status + ' | ' + (item.message || item.reason || ''));
-    }
-    vscode.window.showWarningMessage(result.message + '，详情见输出面板');
-    output.show(true);
-    return;
-  }
-
-  const commit = shortSha(result.commitSha);
-  for (const item of result.results) {
-    output.appendLine(
-      '  ' + item.path + ' | ' + (item.deleted ? '删除' : '写入') + (item.alreadyAbsent ? '（远端已无此文件）' : '')
-    );
-  }
-
-  const fetchNote =
-    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
-  const text =
-    '已写入 ' +
-    result.owner +
-    '/' +
-    result.repo +
-    '@' +
-    result.branch +
-    '，提交 ' +
-    commit +
-    '（' +
-    result.results.length +
-    ' 个文件）' +
-    fetchNote;
-
-  output.appendLine(text);
-  if (result.gitFetch && result.gitFetch.ok === false) vscode.window.showWarningMessage(text);
-  else vscode.window.showInformationMessage(text);
+function defaultCommitMessage(fileCount) {
+  return 'github-sync: 同步 ' + fileCount + ' 个暂存文件';
 }
 
 async function askCommitMessage(fileCount) {
-  const fallback = 'github-sync: 同步 ' + fileCount + ' 个暂存文件';
+  const fallback = defaultCommitMessage(fileCount);
   const value = await vscode.window.showInputBox({
     prompt: '远端提交信息',
     value: fallback,
@@ -256,12 +251,25 @@ async function askCommitMessage(fileCount) {
   return value.trim() || fallback;
 }
 
+/** 写入 confirmBranches 里的分支前弹窗二次确认，命令与面板共用 */
+async function confirmBranch(target) {
+  const confirmBranches = config().get('confirmBranches') || [];
+  if (!confirmBranches.includes(target.branch)) return true;
+
+  const ok = await vscode.window.showWarningMessage(
+    '即将向 ' + target.branch + ' 分支写入远端提交（' + target.owner + '/' + target.repo + '），确认继续？',
+    { modal: true },
+    '继续'
+  );
+  return ok === '继续';
+}
+
 /** 冲突后按用户选择覆盖远端：跳过 baseSha 复核，整批重写一次 */
 async function resolveConflict(result, target, message) {
   if (result.status !== 'conflict') return result;
 
   const conflicts = result.results.filter((item) => item.status === 'conflict');
-  output.appendLine('冲突文件：' + conflicts.map((item) => item.path + '（远端 ' + shortSha(item.remoteSha) + '）').join('，'));
+  log.appendLine('冲突文件：' + conflicts.map((item) => item.path + '（远端 ' + shortSha(item.remoteSha) + '）').join('，'));
 
   const picked = await vscode.window.showWarningMessage(
     '有 ' + conflicts.length + ' 个文件在远端已被改动，整批未写入。',
@@ -270,7 +278,7 @@ async function resolveConflict(result, target, message) {
     '查看详情'
   );
   if (picked === '查看详情') {
-    output.show(true);
+    log.show(true);
     return null;
   }
   if (picked !== '覆盖远端') return null;
@@ -282,9 +290,137 @@ async function resolveConflict(result, target, message) {
   );
   if (ok !== '确认覆盖') return null;
 
-  output.appendLine('用户选择覆盖远端，跳过 baseSha 复核重新写入');
+  log.appendLine('用户选择覆盖远端，跳过 baseSha 复核重新写入');
   return createService().syncStaged({ ...target, message, force: true });
 }
+
+/** 真正执行同步（含冲突交互），命令与面板共用；用户中途取消返回 null */
+async function executeSync({ repo, target, message }) {
+  inFlight = true;
+  refreshStatusBar(repo);
+  try {
+    return await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: '同步暂存区到 GitHub',
+        cancellable: false,
+      },
+      async (progress) => {
+        progress.report({ message: target.owner + '/' + target.repo + '@' + target.branch });
+        const first = await createService().syncStaged({ ...target, message });
+        return resolveConflict(first, target, message);
+      }
+    );
+  } finally {
+    inFlight = false;
+    refreshStatusBar(repo);
+    broadcastState();
+  }
+}
+
+function writeResultLog(result) {
+  if (result.status === 'empty') {
+    log.appendLine(result.message);
+    return;
+  }
+
+  if (result.status === 'rejected' || result.status === 'error') {
+    log.appendLine('整批未写入：' + result.message);
+    for (const item of result.results) {
+      if (item.status === 'skipped') continue;
+      log.appendLine('  ' + item.path + ' | ' + item.status + ' | ' + (item.message || item.reason || ''));
+    }
+    return;
+  }
+
+  const commit = shortSha(result.commitSha);
+  for (const item of result.results) {
+    log.appendLine('  ' + item.path + ' | ' + (item.deleted ? '删除' : '写入') + (item.alreadyAbsent ? '（远端已无此文件）' : ''));
+  }
+
+  const fetchNote =
+    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+  log.appendLine(
+    '已写入 ' +
+      result.owner +
+      '/' +
+      result.repo +
+      '@' +
+      result.branch +
+      '，提交 ' +
+      commit +
+      '（' +
+      result.results.length +
+      ' 个文件）' +
+      fetchNote
+  );
+}
+
+function resultNotice(result) {
+  if (result.status === 'empty') return { level: 'info', text: result.message };
+  if (result.status === 'rejected' || result.status === 'error') {
+    return { level: 'warning', text: result.message + '，详情见输出面板' };
+  }
+  const fetchNote =
+    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+  return {
+    level: result.gitFetch && result.gitFetch.ok === false ? 'warning' : 'info',
+    text:
+      '已写入 ' +
+      result.owner +
+      '/' +
+      result.repo +
+      '@' +
+      result.branch +
+      '，提交 ' +
+      shortSha(result.commitSha) +
+      '（' +
+      result.results.length +
+      ' 个文件）' +
+      fetchNote,
+  };
+}
+
+function reportResult(result) {
+  writeResultLog(result);
+  const notice = resultNotice(result);
+  if (notice.level === 'warning') {
+    if (result.status === 'rejected' || result.status === 'error') log.show(true);
+    vscode.window.showWarningMessage(notice.text);
+    return;
+  }
+  vscode.window.showInformationMessage(notice.text);
+}
+
+/** 把编排结果压成面板能直接渲染的结构 */
+function toPanelResult(result) {
+  const fetchNote =
+    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+  return {
+    status: result.status,
+    message: result.message || '',
+    owner: result.owner,
+    repo: result.repo,
+    branch: result.branch,
+    commitSha: result.commitSha || null,
+    fetchNote,
+    files: (result.results || []).map((item) => ({
+      path: item.path,
+      status: item.status,
+      deleted: !!item.deleted,
+      alreadyAbsent: !!item.alreadyAbsent,
+      localSha: item.localSha || null,
+      remoteSha: item.remoteSha || null,
+      note: item.message || item.reason || '',
+    })),
+  };
+}
+
+function emptyPanelResult(target, status, message) {
+  return toPanelResult({ status, message, owner: target.owner, repo: target.repo, branch: target.branch, results: [] });
+}
+
+/* ------------------------------ 同步 ------------------------------ */
 
 async function commandSyncStaged(arg) {
   if (inFlight) {
@@ -302,60 +438,59 @@ async function commandSyncStaged(arg) {
 
   const message = await askCommitMessage(staged.files.length);
   if (message === null) return;
+  if (!(await confirmBranch(target))) return;
 
-  const confirmBranches = config().get('confirmBranches') || [];
-  if (confirmBranches.includes(target.branch)) {
-    const ok = await vscode.window.showWarningMessage(
-      '即将向 ' + target.branch + ' 分支写入远端提交（' + target.owner + '/' + target.repo + '），确认继续？',
-      { modal: true },
-      '继续'
-    );
-    if (ok !== '继续') return;
-  }
-
-  inFlight = true;
-  refreshStatusBar(repo);
-  try {
-    await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: '同步暂存区到 GitHub',
-        cancellable: false,
-      },
-      async (progress) => {
-        progress.report({ message: target.owner + '/' + target.repo + '@' + target.branch });
-        const first = await createService().syncStaged({ ...target, message });
-        const final = await resolveConflict(first, target, message);
-        if (final) reportResult(final);
-      }
-    );
-  } finally {
-    inFlight = false;
-    refreshStatusBar(repo);
-  }
+  const final = await executeSync({ repo, target, message });
+  if (final) reportResult(final);
 }
 
-async function commandCheckStatus(arg) {
+/** 面板入口：提交信息由面板输入框给出，其余校验与命令一致 */
+async function panelSync({ message } = {}) {
+  if (inFlight) throw new AppError('busy', '已有同步任务在进行中');
+
+  const repo = pickRepository();
+  const target = resolveTarget(repo);
+  const staged = await readStagedChanges(runGit, target.cwd, { maxFileBytes: config().get('maxFileBytes') });
+  if (staged.files.length === 0) {
+    return emptyPanelResult(target, 'empty', '暂存区没有可同步的变化');
+  }
+
+  const commitMessage = (message || '').trim() || defaultCommitMessage(staged.files.length);
+  if (!(await confirmBranch(target))) {
+    return emptyPanelResult(target, 'cancelled', '已在分支确认弹窗中取消，未写入远端');
+  }
+
+  const final = await executeSync({ repo, target, message: commitMessage });
+  if (!final) {
+    return emptyPanelResult(target, 'cancelled', '已取消，未写入远端');
+  }
+  writeResultLog(final);
+  return toPanelResult(final);
+}
+
+/* ------------------------------ 比对 ------------------------------ */
+
+async function runCheck(arg) {
   const repo = pickRepository(arg);
   const target = resolveTarget(repo);
   const staged = await readStagedChanges(runGit, target.cwd, { maxFileBytes: config().get('maxFileBytes') });
   const paths = staged.files.filter((file) => !file.deleted).map((file) => file.path);
   if (paths.length === 0) {
-    vscode.window.showInformationMessage('暂存区没有可比较的文件');
-    return;
+    return { status: 'empty', message: '暂存区没有可比较的文件', rows: [] };
   }
 
   const result = await createService().checkStatus({ ...target, paths });
-  output.appendLine('比对 ' + target.owner + '/' + target.repo + '@' + result.branch + '（' + paths.length + ' 个文件）');
+  log.appendLine('比对 ' + target.owner + '/' + target.repo + '@' + result.branch + '（' + paths.length + ' 个文件）');
 
   let same = 0;
   let ahead = 0;
   let missing = 0;
-  for (const item of result.results) {
+  const rows = result.results.map((item) => {
+    const state = item.inSync ? '一致' : item.remoteAhead ? '远端已不同' : '远端缺失';
     if (item.inSync) same += 1;
     else if (item.remoteAhead) ahead += 1;
     else missing += 1;
-    output.appendLine(
+    log.appendLine(
       '  ' +
         item.path +
         ' | 本地 ' +
@@ -363,16 +498,30 @@ async function commandCheckStatus(arg) {
         ' | 远端 ' +
         shortSha(item.remoteSha) +
         ' | ' +
-        (item.inSync ? '一致' : item.remoteAhead ? '远端已不同' : '远端缺失')
+        state
     );
+    return { path: item.path, localSha: item.localSha, remoteSha: item.remoteSha, state };
+  });
+
+  return { status: 'ok', branch: result.branch, same, ahead, missing, rows };
+}
+
+async function commandCheckStatus(arg) {
+  const result = await runCheck(arg);
+  if (result.status === 'empty') {
+    vscode.window.showInformationMessage(result.message);
+    return;
   }
-  output.show(true);
+  log.show(true);
   vscode.window.showInformationMessage(
-    '比对完成：一致 ' + same + '，远端不同 ' + ahead + '，远端缺失 ' + missing
+    '比对完成：一致 ' + result.same + '，远端不同 ' + result.ahead + '，远端缺失 ' + result.missing
   );
 }
 
-async function commandShowDiff(arg) {
+/* ------------------------------ 差异 ------------------------------ */
+
+/** arg 为命令携带的 Uri/路径，path 为面板点选的单个文件 */
+async function runShowDiff({ arg, path } = {}) {
   const repo = pickRepository(arg);
   const target = resolveTarget(repo);
   const staged = await readStagedChanges(runGit, target.cwd, { maxFileBytes: config().get('maxFileBytes') });
@@ -380,12 +529,14 @@ async function commandShowDiff(arg) {
     .filter((file) => !file.deleted && !staged.rejections.has(file.path) && staged.locals.has(file.path))
     .map((file) => file.path);
   if (candidates.length === 0) {
-    vscode.window.showInformationMessage('暂存区没有可比较的文本文件');
-    return;
+    return { opened: false, message: '暂存区没有可比较的文本文件' };
   }
 
-  const picked = await vscode.window.showQuickPick(candidates, { placeHolder: '选择要与远端比较的文件' });
-  if (!picked) return;
+  let picked = path && candidates.includes(path) ? path : null;
+  if (!picked) {
+    picked = await vscode.window.showQuickPick(candidates, { placeHolder: '选择要与远端比较的文件' });
+  }
+  if (!picked) return { opened: false };
 
   const localBuffer = await readIndexFile(runGit, target.cwd, picked);
   const client = await createClient();
@@ -401,58 +552,138 @@ async function commandShowDiff(arg) {
   const left = provider.add(picked + '（远端 ' + target.branch + '）', remote.text);
   const right = provider.add(picked + '（本地暂存）', localBuffer.toString('utf8'));
   await vscode.commands.executeCommand('vscode.diff', left, right, picked + '（远端 ↔ 本地暂存）');
+  return { opened: true, path: picked };
 }
+
+/* ------------------------------ 授权 ------------------------------ */
 
 /** 把授权状态与当前可用入口写进输出面板：未授权给步骤，已授权给命令清单 */
 async function logAuthStatus() {
-  output.appendLine('—— 授权状态 ——');
+  log.appendLine('—— 授权状态 ——');
   try {
     const session = await auth.getToken({ context: extContext });
     const source =
       session.source === 'vscode-github'
         ? 'VS Code 内置 GitHub 认证' + (session.label ? '（@' + session.label + '）' : '')
         : '设备授权 token（保存在 SecretStorage，重启窗口后仍有效）';
-    output.appendLine('已授权：' + source);
-    output.appendLine('可用命令：');
-    output.appendLine('  GitHub 同步：同步暂存区到远端 —— 把索引区变更写成一次远端提交，成功后自动 git fetch');
-    output.appendLine('  GitHub 同步：比对本地与远端 —— 逐文件比较索引内容与远端 blob sha');
-    output.appendLine('  GitHub 同步：查看与远端的差异 —— 选文件后用 diff 视图对比远端与本地暂存');
-    output.appendLine('  GitHub 同步：退出登录（清除本机保存的 token）');
-    output.appendLine('入口：源代码管理标题栏的云上传/比对图标、状态栏「GitHub 同步」、命令面板');
+    log.appendLine('已授权：' + source);
+    log.appendLine('可用入口：');
+    log.appendLine('  侧边栏 GitHub 同步控制面板 —— 同步、比对、差异、配置、授权、日志都在面板里');
+    log.appendLine('  命令面板「GitHub 同步：…」与源代码管理标题栏的云上传/比对图标仍然可用');
   } catch (err) {
-    output.appendLine('未授权：' + err.message);
-    output.appendLine('授权步骤：');
-    output.appendLine('  1. 命令面板执行「GitHub 同步：登录 GitHub」');
-    output.appendLine('  2. 内置 GitHub 认证不可用时自动改用设备授权，此时需要先在设置 githubSync.clientId 填入启用了 Device Flow 的 OAuth App Client ID');
-    output.appendLine('  3. 按弹窗提示打开 github.com/login/device，输入设备码并点 Authorize（scope 为 repo）');
-    output.appendLine('  4. token 会存入 SecretStorage，之后重启窗口无需重新授权');
-    output.appendLine('  若访问 GitHub 被拦截，先在 githubSync.proxy 或 VS Code http.proxy 配置代理');
+    log.appendLine('未授权：' + err.message);
+    log.appendLine('授权步骤：');
+    log.appendLine('  1. 在侧边栏控制面板点「登录 GitHub」（或命令面板执行「GitHub 同步：登录 GitHub」）');
+    log.appendLine('  2. 内置 GitHub 认证不可用时自动改用设备授权，此时需要先在面板或设置里填入启用了 Device Flow 的 OAuth App Client ID');
+    log.appendLine('  3. 按弹窗提示打开 github.com/login/device，输入设备码并点 Authorize（scope 为 repo）');
+    log.appendLine('  4. token 会存入 SecretStorage，之后重启窗口无需重新授权');
+    log.appendLine('  若访问 GitHub 被拦截，先在面板或设置里配置代理');
   }
 }
 
-async function commandSignIn() {
+async function runSignIn() {
   try {
     const session = await vscode.authentication.getSession('github', ['repo'], { createIfNone: true });
-    output.appendLine('已通过 VS Code 内置 GitHub 认证登录：@' + session.account.label);
+    log.appendLine('已通过 VS Code 内置 GitHub 认证登录：@' + session.account.label);
     vscode.window.showInformationMessage('已登录 GitHub：@' + session.account.label);
   } catch (err) {
-    output.appendLine('内置 GitHub 认证不可用（' + err.message + '），改用设备授权');
+    log.appendLine('内置 GitHub 认证不可用（' + err.message + '），改用设备授权');
     const token = await auth.signInWithDeviceFlow({
       context: extContext,
       clientId: config().get('clientId'),
       fetchImpl: await createNetworkFetch(),
-      output,
+      output: log,
     });
     vscode.window.showInformationMessage('设备授权成功，token 已保存（尾号 ' + token.slice(-4) + '）');
   }
   await logAuthStatus();
 }
 
-async function commandSignOut() {
+async function runSignOut() {
   await auth.signOut({ context: extContext });
   vscode.window.showInformationMessage('已清除本机保存的设备授权 token；VS Code 内置 GitHub 登录请在账号菜单中退出');
   await logAuthStatus();
 }
+
+/* ------------------------------ 面板状态 ------------------------------ */
+
+function readPanelConfig() {
+  const cfg = config();
+  return toPanelConfig({
+    owner: cfg.get('owner'),
+    repo: cfg.get('repo'),
+    branch: cfg.get('branch'),
+    maxFileBytes: cfg.get('maxFileBytes'),
+    confirmBranches: cfg.get('confirmBranches'),
+    clientId: cfg.get('clientId'),
+    proxy: cfg.get('proxy'),
+  });
+}
+
+/** 面板保存配置：合法项直接写进用户设置，非法项单独回传给界面提示 */
+async function savePanelConfig(input) {
+  const { settings, errors } = normalizeConfig(input || {});
+  const cfg = config();
+  for (const key of Object.keys(settings)) {
+    await cfg.update(key, settings[key], vscode.ConfigurationTarget.Global);
+  }
+  if (Object.keys(settings).length > 0) {
+    log.appendLine('配置已更新：' + Object.keys(settings).join('、') + (errors.length ? '（部分字段未通过校验）' : ''));
+  }
+  return { errors, config: readPanelConfig() };
+}
+
+async function getPanelState() {
+  const state = {
+    config: readPanelConfig(),
+    target: null,
+    targetError: null,
+    staged: { count: 0, files: [], error: null },
+    auth: { signedIn: false, source: '', label: '' },
+    inFlight,
+  };
+
+  try {
+    const repo = pickRepository();
+    const target = resolveTarget(repo);
+    state.target = { owner: target.owner, repo: target.repo, branch: target.branch };
+    try {
+      const raw = (await runGit(target.cwd, ['diff', '--cached', '--name-status', '-z', '-M'])).toString('utf8');
+      const files = parseNameStatus(raw).map((file) => ({ path: file.path, deleted: !!file.deleted }));
+      state.staged = { count: files.length, files, error: null };
+    } catch (err) {
+      state.staged = { count: 0, files: [], error: '读取暂存区失败：' + err.message };
+    }
+  } catch (err) {
+    state.targetError = err.message;
+  }
+
+  try {
+    const session = await auth.getToken({ context: extContext });
+    state.auth = { signedIn: true, source: session.source, label: session.label || '' };
+  } catch (err) {
+    state.auth = { signedIn: false, source: '', label: '' };
+  }
+
+  return state;
+}
+
+const panelOps = {
+  getState: getPanelState,
+  saveConfig: savePanelConfig,
+  sync: panelSync,
+  check: () => runCheck(),
+  showDiff: (path) => runShowDiff({ path }),
+  signIn: async () => {
+    await runSignIn();
+    return { message: '已登录 GitHub' };
+  },
+  signOut: async () => {
+    await runSignOut();
+    return { message: '已清除本机保存的 token' };
+  },
+  showOutput: () => log.show(true),
+};
 
 function activate(context) {
   extContext = context;
@@ -463,24 +694,49 @@ function activate(context) {
   statusBar.show();
 
   provider = new ContentProvider();
+  panel = createPanelProvider({ ops: panelOps });
+
+  const logSubscription = (line) => panel.pushLog(line);
+  logListeners.add(logSubscription);
 
   context.subscriptions.push(
     output,
     statusBar,
     vscode.workspace.registerTextDocumentContentProvider(CONTENT_SCHEME, provider),
+    vscode.window.registerWebviewViewProvider(PANEL_VIEW_ID, panel, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
     vscode.commands.registerCommand('githubSync.syncStaged', command(commandSyncStaged)),
     vscode.commands.registerCommand('githubSync.checkStatus', command(commandCheckStatus)),
-    vscode.commands.registerCommand('githubSync.showDiff', command(commandShowDiff)),
-    vscode.commands.registerCommand('githubSync.signIn', command(commandSignIn)),
-    vscode.commands.registerCommand('githubSync.signOut', command(commandSignOut)),
-    vscode.commands.registerCommand('githubSync.showOutput', () => output.show(true))
+    vscode.commands.registerCommand('githubSync.showDiff', command((arg) => runShowDiff({ arg }))),
+    vscode.commands.registerCommand('githubSync.signIn', command(runSignIn)),
+    vscode.commands.registerCommand('githubSync.signOut', command(runSignOut)),
+    vscode.commands.registerCommand('githubSync.showOutput', () => log.show(true)),
+    vscode.commands.registerCommand('githubSync.openPanel', () =>
+      vscode.commands.executeCommand(PANEL_VIEW_ID + '.focus')
+    ),
+    {
+      dispose: () => {
+        logListeners.delete(logSubscription);
+        if (broadcastTimer) {
+          clearTimeout(broadcastTimer);
+          broadcastTimer = null;
+        }
+        panel = null;
+      },
+    }
   );
 
   watchRepositories(context);
-  output.appendLine('GitHub 同步扩展已激活');
-  logAuthStatus().catch((err) => output.appendLine('读取授权状态失败：' + err.message));
+  log.appendLine('GitHub 同步扩展已激活');
+  logAuthStatus().catch((err) => log.appendLine('读取授权状态失败：' + err.message));
 }
 
-function deactivate() {}
+function deactivate() {
+  if (broadcastTimer) {
+    clearTimeout(broadcastTimer);
+    broadcastTimer = null;
+  }
+}
 
 module.exports = { activate, deactivate };

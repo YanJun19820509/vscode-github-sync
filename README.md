@@ -37,16 +37,36 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 
 ## 首次配置
 
-1. 命令面板执行 **GitHub 同步：登录 GitHub**
+1. 点活动栏的 **GitHub 同步** 图标打开控制面板（或命令面板执行 **GitHub 同步：打开控制面板**）
+2. 在面板点 **登录 GitHub**
    - 优先走 VS Code 内置 GitHub 认证（免注册 OAuth App）
-   - 内置认证不可用时自动退回设备授权：设置 `githubSync.clientId` 为启用了 Device Flow 的 OAuth App Client ID，再执行一次即可
-2. 一般情况下无需配置仓库信息：`owner` / `repo` 会从 `origin` 远端地址解析，`branch` 取当前本地分支
-3. 在多仓库工作区、或 origin 不是目标仓库时，显式设置 `githubSync.owner` / `githubSync.repo` / `githubSync.branch`
+   - 内置认证不可用时自动退回设备授权：在面板「配置」里填 `OAuth App Client ID`（需启用 Device Flow），再点一次即可
+3. 一般情况下无需配置仓库信息：`owner` / `repo` 会从 `origin` 远端地址解析，`branch` 取当前本地分支；面板顶部会显示解析结果
+4. 在多仓库工作区、或 origin 不是目标仓库时，在面板「配置」里显式填写 `owner` / `repo` / `branch`
+
+## 控制面板
+
+活动栏 **GitHub 同步** 里的「控制面板」把全部配置和命令收进一个侧边栏视图：
+
+| 区域 | 内容 |
+| --- | --- |
+| 状态 | 授权来源（内置认证 / 设备授权 token）、目标 `owner/repo@branch`、解析失败原因 |
+| 提交与动作 | 提交信息输入框、**同步暂存区到远端**、**比对本地与远端**、**查看差异**、**输出日志**、**登录 / 退出登录** |
+| 暂存区 | 待同步文件清单，每行可点「差异」直接和远端比对 |
+| 同步结果 | 最近一次同步的提交 sha 与逐文件状态（写入 / 删除 / 冲突 / 拒绝） |
+| 比对结果 | 逐文件的本地 sha、远端 sha 与一致状态 |
+| 配置 | 7 个配置项的输入控件，**保存配置**后立即生效 |
+| 日志 | 最近 400 行日志，与输出面板同源 |
+
+配置项在面板里改完点「保存配置」即写回 VS Code 用户设置，设置页与面板看到的是同一份数据；命令面板、SCM 标题栏按钮、状态栏这些原有入口保持不变。
 
 ## 命令
 
+日常操作走侧边栏控制面板；下面这些命令仍然保留，作为命令面板与标题栏入口。
+
 | 命令 | 说明 |
 | --- | --- |
+| `GitHub 同步：打开控制面板` | 聚焦侧边栏控制面板 |
 | `GitHub 同步：同步暂存区到远端` | 把索引区变更写成一次远端提交；成功后执行 `git fetch` |
 | `GitHub 同步：比对本地与远端` | 逐文件比较索引内容与远端 blob sha，结果打印到输出面板 |
 | `GitHub 同步：查看与远端的差异` | 选择文件后用 `vscode.diff` 对比「远端 ↔ 本地暂存」 |
@@ -58,6 +78,7 @@ code --install-extension github-sync-vscode-0.1.0.vsix
 
 ## 配置项
 
+下表 7 项都可以在控制面板的「配置」区直接编辑并保存；保存在 VS Code 用户设置里，设置页同样能看到。
 | 配置 | 默认值 | 说明 |
 | --- | --- | --- |
 | `githubSync.owner` | `""` | 账号或组织；留空从 origin 解析 |
@@ -116,16 +137,17 @@ node scripts/make-icon.js --background "#0d1117" --out assets/icon-dark.png
 ## 开发
 
 ```bash
-npm test    # node --test，49 个用例，不需要安装依赖
+npm test    # node --test，54 个用例，不需要安装依赖
 ```
 
-测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制按原字节编码、超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）。
+测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制按原字节编码、超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）、面板配置的规范化与校验。
 
 ## 目录结构
 
 ```
 src/
-  extension.js          激活入口：命令、状态栏、输出面板、差异对比、冲突交互
+  extension.js          激活入口：命令、状态栏、输出面板、差异对比、冲突交互、面板操作
+  panel.js              侧边栏控制面板：WebviewView 渲染、消息与服务端动作的对应
   auth.js               凭据获取：内置 GitHub 认证 → 设备授权兜底（SecretStorage）
   device-flow.js        设备授权轮询（可 AbortSignal 取消）
   core/                 不依赖 vscode，可单独单测
@@ -136,6 +158,7 @@ src/
     classify-error.js   错误分类与是否可重试
     github-client.js    REST + Git Data API，含重试与 stage 语义
     proxy-fetch.js      CONNECT 隧道实现，对外给一个 fetch 兼容接口
+    panel-config.js     面板表单 ↔ 设置的规范化与校验
     sync-service.js     编排：校验 → 查 sha → 原子提交 → git fetch
   core/errors.js        统一错误类型
 scripts/make-icon.js    图标生成
