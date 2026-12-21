@@ -262,7 +262,66 @@ function createGithubClient({
     return { commitSha: commit.sha, results };
   }
 
-  return { getBranchHead, fetchRemoteShas, fetchFileText, syncFiles };
+  /** 当前 token 对应的登录账号 login；创建个人仓库与拼装地址都需要它 */
+  async function getAuthenticatedUser() {
+    const data = await getJson(baseUrl + '/user', { stage: 'safe' });
+    const login = data && data.login;
+    if (!login) throw new AppError('github_error', '读取当前登录账号失败：GitHub 响应缺少 login');
+    return login;
+  }
+
+  /**
+   * 在当前登录账号下创建仓库。
+   * GitHub 只在 auto_init 为 true 时才应用 license_template，因此选了 License 必然产生一个初始提交。
+   * 创建属于会产生副作用且不可安全重放的请求（重发会撞同名 422），按写入阶段处理不自动重试。
+   */
+  async function createRepo({ name, visibility = 'private', license } = {}) {
+    const body = { name, private: visibility !== 'public' };
+    if (license) {
+      body.license_template = license;
+      body.auto_init = true;
+    }
+
+    let data;
+    try {
+      data = await getJson(baseUrl + '/user/repos', { method: 'POST', body, stage: 'write' });
+    } catch (err) {
+      throw mapCreateRepoError(err);
+    }
+
+    const owner = data && data.owner && data.owner.login;
+    if (!owner || !data.name) {
+      throw new AppError('github_error', '创建仓库失败：GitHub 响应缺少 owner 或仓库名');
+    }
+    const fullName = owner + '/' + data.name;
+    return {
+      owner,
+      name: data.name,
+      url: data.html_url || 'https://github.com/' + fullName,
+      cloneUrl: data.clone_url || 'https://github.com/' + fullName + '.git',
+      defaultBranch: data.default_branch || '',
+      private: typeof data.private === 'boolean' ? data.private : body.private,
+    };
+  }
+
+  /** 建仓失败时替换掉面向同步写入的通用分类，直接给出建仓场景的明确错误码 */
+  function mapCreateRepoError(err) {
+    if (!err || err.status === undefined || err.rateLimited) return err;
+    const extra = { status: err.status, githubMessage: err.githubMessage, stage: err.stage };
+    if (err.status === 403) {
+      return new AppError('repo_create_forbidden', '权限不足：当前账号或 token 无权创建仓库', extra);
+    }
+    if (err.status === 422) {
+      const detail = String(err.githubMessage || '');
+      if (/already exists/i.test(detail)) {
+        return new AppError('repo_already_exists', '仓库名已存在：该账号下已有同名仓库', extra);
+      }
+      return new AppError('repo_create_validation', '创建仓库被 GitHub 拒绝：' + (detail || '请求参数不合法'), extra);
+    }
+    return err;
+  }
+
+  return { getBranchHead, fetchRemoteShas, fetchFileText, syncFiles, getAuthenticatedUser, createRepo };
 }
 
 module.exports = { createGithubClient, API_BASE };

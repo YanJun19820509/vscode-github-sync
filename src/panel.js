@@ -1,4 +1,5 @@
 const { classifyError } = require('./core/classify-error');
+const { LICENSE_TEMPLATES } = require('./core/create-repo');
 
 const MAX_LOG_LINES = 400;
 
@@ -100,6 +101,16 @@ function createPanelProvider({ ops }) {
         await runAction('savePat', '保存 token', async () => {
           const result = await ops.savePat(message.token);
           post({ type: 'patSaved', message: result.message });
+        });
+        return;
+      case 'createRepo':
+        await runAction('createRepo', '创建 GitHub 仓库', async () => {
+          const result = await ops.createRepo({
+            name: message.name,
+            visibility: message.visibility,
+            license: message.license,
+          });
+          post({ type: 'notice', level: 'info', message: result.message });
         });
         return;
       case 'signOut':
@@ -212,6 +223,17 @@ input {
   font-size: 12px;
 }
 input:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+select {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--vscode-dropdown-background);
+  color: var(--vscode-dropdown-foreground);
+  border: 1px solid var(--vscode-dropdown-border, transparent);
+  border-radius: 2px;
+  padding: 3px 6px;
+  font-family: inherit;
+  font-size: 12px;
+}
 details { margin-top: 10px; padding-top: 6px; border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.2)); }
 summary { cursor: pointer; font-weight: 600; }
 .badge {
@@ -253,6 +275,10 @@ summary { cursor: pointer; font-weight: 600; }
   word-break: break-all;
 }
 `;
+
+const LICENSE_OPTIONS_HTML = LICENSE_TEMPLATES.map(
+  (item) => '<option value="' + item.value + '">' + item.label + '</option>'
+).join('');
 
 const BODY = [
   '<div class="head">',
@@ -297,6 +323,23 @@ const BODY = [
   '  <summary>比对结果</summary>',
   '  <div id="checkBody" class="list small muted">尚未比对</div>',
   '</details>',
+  '<details id="createRepoBox">',
+  '  <summary>创建 GitHub 仓库</summary>',
+  '  <div class="form">',
+  '    <label class="field"><span>仓库名（默认当前工作区文件夹名）</span><input id="create-name" type="text" placeholder="my-project"></label>',
+  '    <label class="field"><span>可见性</span>',
+  '      <select id="create-visibility">',
+  '        <option value="private">私有（private）</option>',
+  '        <option value="public">公开（public）</option>',
+  '      </select>',
+  '    </label>',
+  '    <label class="field"><span>License（选择后会由 GitHub 生成初始提交）</span>',
+  '      <select id="create-license">' + LICENSE_OPTIONS_HTML + '</select>',
+  '    </label>',
+  '    <div class="row"><button id="createRepo">创建仓库</button></div>',
+  '    <div class="small muted">只创建远端仓库并关联本地 origin，不上传本地代码</div>',
+  '  </div>',
+  '</details>',
   '<details id="configBox">',
   '  <summary>配置</summary>',
   '  <div class="form">',
@@ -321,11 +364,12 @@ const SCRIPT = `
 const api = acquireVsCodeApi();
 const byId = (id) => document.getElementById(id);
 const CONFIG_KEYS = ['owner', 'repo', 'branch', 'maxFileBytes', 'confirmBranches', 'clientId', 'proxy'];
-const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut', 'usePat', 'savePat'];
+const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut', 'usePat', 'savePat', 'createRepo'];
 
 let state = null;
 let busy = null;
 let configDirty = false;
+let nameTouched = false;
 let logCount = 0;
 
 function send(type, payload) {
@@ -378,6 +422,7 @@ function applyBusy() {
   byId('check').disabled = locked || empty;
   byId('diff').disabled = locked || empty;
   byId('sync').textContent = busy === 'sync' ? '同步中…' : '同步暂存区到远端';
+  byId('createRepo').textContent = busy === 'createRepo' ? '创建中…' : '创建仓库';
 }
 
 function appendLog(lines) {
@@ -462,6 +507,11 @@ function renderState(next) {
   problem.textContent = problems.join('；');
   problem.classList.toggle('hidden', problems.length === 0);
 
+  const nameInput = byId('create-name');
+  if (!nameTouched && document.activeElement !== nameInput) {
+    nameInput.value = next.createRepo && next.createRepo.defaultName ? next.createRepo.defaultName : '';
+  }
+
   renderStaged(next.staged);
   renderConfig(next.config);
   applyBusy();
@@ -533,6 +583,16 @@ byId('usePat').addEventListener('click', () => {
 byId('savePat').addEventListener('click', () => send('savePat', { token: byId('pat').value }));
 byId('signOut').addEventListener('click', () => send('signOut'));
 byId('save').addEventListener('click', () => send('saveConfig', { config: collectConfig() }));
+byId('create-name').addEventListener('input', () => {
+  nameTouched = true;
+});
+byId('createRepo').addEventListener('click', () =>
+  send('createRepo', {
+    name: byId('create-name').value,
+    visibility: byId('create-visibility').value,
+    license: byId('create-license').value,
+  })
+);
 
 for (const key of CONFIG_KEYS) {
   byId('cfg-' + key).addEventListener('input', () => {

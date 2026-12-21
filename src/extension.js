@@ -1,4 +1,5 @@
 const vscode = require('vscode');
+const path = require('path');
 const { AppError } = require('./core/errors');
 const { runGit } = require('./core/git-runner');
 const { readStagedChanges, readIndexFile, parseNameStatus } = require('./core/git-index');
@@ -7,6 +8,7 @@ const { classifyError } = require('./core/classify-error');
 const { createGithubClient } = require('./core/github-client');
 const { createFetch, resolveProxy } = require('./core/proxy-fetch');
 const { createSyncService } = require('./core/sync-service');
+const { createRepoService, validateRepoName, LICENSE_TEMPLATES } = require('./core/create-repo');
 const { toPanelConfig, normalizeConfig } = require('./core/panel-config');
 const { createPanelProvider } = require('./panel');
 const auth = require('./auth');
@@ -606,6 +608,103 @@ async function runSignOut() {
   await logAuthStatus();
 }
 
+/* ------------------------------ 创建仓库 ------------------------------ */
+
+const VISIBILITY_PICKS = [
+  { label: '私有（private，默认）', value: 'private' },
+  { label: '公开（public）', value: 'public' },
+];
+
+/** 建仓目标目录：当前活动编辑器所在的工作区文件夹，否则第一个工作区文件夹 */
+function pickWorkspaceFolder() {
+  const folders = vscode.workspace.workspaceFolders || [];
+  if (folders.length === 0) {
+    throw new AppError('no_workspace', '没有可用的工作区文件夹，请先用 VS Code 打开一个文件夹');
+  }
+  const editor = vscode.window.activeTextEditor;
+  if (editor) {
+    const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    if (folder) return folder;
+  }
+  return folders[0];
+}
+
+function defaultRepoName(folder) {
+  return path.basename(folder.uri.fsPath);
+}
+
+/** 只创建远端仓库并关联本地，不上传本地代码；命令与面板共用 */
+async function executeCreateRepo({ folder, name, visibility, license }) {
+  const service = createRepoService({ runGit, getClient: createClient });
+  return vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: '创建 GitHub 仓库',
+      cancellable: false,
+    },
+    async (progress) => {
+      progress.report({ message: name });
+      const result = await service.create({ cwd: folder.uri.fsPath, name, visibility, license });
+      log.appendLine(result.message);
+      return result;
+    }
+  );
+}
+
+async function askRepoName(fallback) {
+  const value = await vscode.window.showInputBox({
+    prompt: '新仓库名称',
+    value: fallback,
+    ignoreFocusOut: true,
+    validateInput: (input) => {
+      try {
+        validateRepoName(input);
+        return null;
+      } catch (err) {
+        return err.message;
+      }
+    },
+  });
+  return value === undefined ? null : value;
+}
+
+async function commandCreateRepo() {
+  const folder = pickWorkspaceFolder();
+  const name = await askRepoName(defaultRepoName(folder));
+  if (name === null) return;
+
+  const visibility = await vscode.window.showQuickPick(VISIBILITY_PICKS, {
+    placeHolder: '选择仓库可见性（默认私有）',
+  });
+  if (!visibility) return;
+
+  const license = await vscode.window.showQuickPick(
+    LICENSE_TEMPLATES.map((item) => ({ label: item.label, value: item.value })),
+    { placeHolder: '选择 License（默认不选，生成空仓库）' }
+  );
+  if (!license) return;
+
+  const result = await executeCreateRepo({
+    folder,
+    name,
+    visibility: visibility.value,
+    license: license.value,
+  });
+  vscode.window.showInformationMessage(result.message);
+}
+
+async function panelCreateRepo(input) {
+  const folder = pickWorkspaceFolder();
+  const data = input || {};
+  const result = await executeCreateRepo({
+    folder,
+    name: data.name,
+    visibility: data.visibility,
+    license: data.license,
+  });
+  return { message: result.message };
+}
+
 /* ------------------------------ 面板状态 ------------------------------ */
 
 function readPanelConfig() {
@@ -641,8 +740,15 @@ async function getPanelState() {
     targetError: null,
     staged: { count: 0, files: [], error: null },
     auth: { signedIn: false, source: '', label: '' },
+    createRepo: { defaultName: '' },
     inFlight,
   };
+
+  try {
+    state.createRepo = { defaultName: defaultRepoName(pickWorkspaceFolder()) };
+  } catch (err) {
+    state.createRepo = { defaultName: '' };
+  }
 
   try {
     const repo = pickRepository();
@@ -673,6 +779,7 @@ const panelOps = {
   getState: getPanelState,
   saveConfig: savePanelConfig,
   sync: panelSync,
+  createRepo: panelCreateRepo,
   check: () => runCheck(),
   showDiff: (path) => runShowDiff({ path }),
   signIn: async () => {
@@ -716,6 +823,7 @@ function activate(context) {
     vscode.commands.registerCommand('githubSync.syncStaged', command(commandSyncStaged)),
     vscode.commands.registerCommand('githubSync.checkStatus', command(commandCheckStatus)),
     vscode.commands.registerCommand('githubSync.showDiff', command((arg) => runShowDiff({ arg }))),
+    vscode.commands.registerCommand('githubSync.createRepo', command(commandCreateRepo)),
     vscode.commands.registerCommand('githubSync.signIn', command(runSignIn)),
     vscode.commands.registerCommand('githubSync.signOut', command(runSignOut)),
     vscode.commands.registerCommand('githubSync.showOutput', () => log.show(true)),

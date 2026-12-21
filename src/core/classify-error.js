@@ -8,6 +8,77 @@ function classifyError(err) {
   const stage = err && err.stage;
   const base = { status, githubMessage, stage };
 
+  // 建仓场景的错误码必须排在 HTTP 状态分支之前：同样 403/422，建仓文案与同步写入完全不同
+  if (err && err.code === 'repo_already_exists') {
+    return {
+      ...base,
+      code: 'repo_already_exists',
+      message: '仓库名已存在：该账号下已有同名仓库',
+      suggestion: '换一个仓库名后重试',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'repo_create_forbidden') {
+    return {
+      ...base,
+      code: 'repo_create_forbidden',
+      message: '权限不足：当前账号或 token 无权创建仓库',
+      suggestion: '确认 token 的 scope 包含 repo，且账号允许创建仓库',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'repo_create_validation') {
+    return {
+      ...base,
+      code: 'repo_create_validation',
+      message: (err && err.message) || '创建仓库被 GitHub 拒绝',
+      suggestion: '检查仓库名与 License 选择；仓库名只能包含字母、数字、-、_、.',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'repo_created_local_failed') {
+    return {
+      ...base,
+      code: 'repo_created_local_failed',
+      message: (err && err.message) || '远端仓库已创建，但本地关联失败',
+      suggestion: '远端仓库已存在，无需重新创建；可在本地手动执行 git init 与 git remote add origin <仓库地址>',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'invalid_repo_name') {
+    return {
+      ...base,
+      code: 'invalid_repo_name',
+      message: (err && err.message) || '仓库名不合法',
+      suggestion: '仓库名只能包含字母、数字、-、_、.，且长度为 1 到 100 个字符',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'no_workspace') {
+    return {
+      ...base,
+      code: 'no_workspace',
+      message: (err && err.message) || '没有可用的工作区文件夹',
+      suggestion: '请先用 VS Code 打开一个文件夹，再创建仓库',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'invalid_repo_visibility') {
+    return {
+      ...base,
+      code: 'invalid_repo_visibility',
+      message: (err && err.message) || '可见性只能是 private 或 public',
+      suggestion: '选择 private（私有）或 public（公开）后重试',
+      retryable: false,
+    };
+  }
+
   if ((err && err.network) || (err && err.code === 'network')) {
     return {
       ...base,

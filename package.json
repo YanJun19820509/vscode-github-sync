@@ -2,7 +2,7 @@
   "name": "github-sync-vscode",
   "displayName": "GitHub 同步",
   "description": "把暂存区的一次性变更以单个提交写入 GitHub 远端分支，不走 git push 上传通道",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "publisher": "local",
   "repository": {
     "type": "git",
@@ -67,6 +67,12 @@
         "command": "githubSync.showDiff",
         "title": "查看与远端的差异",
         "category": "GitHub 同步"
+      },
+      {
+        "command": "githubSync.createRepo",
+        "title": "创建 GitHub 仓库",
+        "category": "GitHub 同步",
+        "icon": "$(repo-create)"
       },
       {
         "command": "githubSync.signIn",

@@ -58,6 +58,7 @@ code --install-extension github-sync-vscode-1.0.0.vsix
 | 暂存区 | 待同步文件清单，每行可点「差异」直接和远端比对 |
 | 同步结果 | 最近一次同步的提交 sha 与逐文件状态（写入 / 删除 / 冲突 / 拒绝） |
 | 比对结果 | 逐文件的本地 sha、远端 sha 与一致状态 |
+| 创建仓库 | 仓库名（默认当前工作区文件夹名）、可见性（默认私有）、License；只创建远端仓库并关联本地，不上传代码 |
 | 配置 | 7 个配置项的输入控件，**保存配置**后立即生效 |
 | 日志 | 最近 400 行日志，与输出面板同源 |
 
@@ -73,6 +74,7 @@ code --install-extension github-sync-vscode-1.0.0.vsix
 | `GitHub 同步：同步暂存区到远端` | 把索引区变更写成一次远端提交；成功后执行 `git fetch` |
 | `GitHub 同步：比对本地与远端` | 逐文件比较索引内容与远端 blob sha，结果打印到输出面板 |
 | `GitHub 同步：查看与远端的差异` | 选择文件后用 `vscode.diff` 对比「远端 ↔ 本地暂存」 |
+| `GitHub 同步：创建 GitHub 仓库` | 在当前登录账号下新建仓库并关联本地 git，不上传本地代码 |
 | `GitHub 同步：登录 GitHub` | 内置 GitHub 认证，失败退回设备授权 |
 | `GitHub 同步：退出登录（清除本机保存的 token）` | 清除本扩展保存的设备授权 token |
 | `GitHub 同步：显示输出日志` | 打开输出面板 |
@@ -107,6 +109,19 @@ Node 自带的 `fetch` 不读 Windows 的系统代理设置，也不读 `HTTP(S)
 
 隧道是一请求一连接（`Connection: close`），不复用连接；每次同步多一次 CONNECT 开销，换来的是不必处理连接池失效与代理空闲超时。
 
+## 创建仓库
+
+把本地工程放到一个新的 GitHub 仓库时，先建仓、再关联本地：
+
+- **范围**：只在当前登录的个人账号下创建（`POST /user/repos`），仓库名默认取当前工作区文件夹名，可见性默认私有（`private`，可选 `public`），License 默认不选
+- **不上传代码**：只创建远端仓库，本地文件不会进入远端
+- **License**：选中时由 GitHub 用 `auto_init` 生成包含 README 与 LICENSE 的初始提交，远端因此不是空仓库；本地首次 `git push` 前需先拉取该提交
+- **关联本地**：
+  - 本地不是 git 仓库：执行 `git init`（分支取远端默认分支，空仓库为 `main`）、添加 `origin`，并把该分支的上游设为 `origin/<分支>`（写入 `branch.<分支>.remote` / `branch.<分支>.merge`）
+  - 已是 git 仓库且没有 `origin`：添加 `origin`，并按当前分支设置同名上游；处于游离 HEAD 时跳过上游设置并在结果里说明
+  - 已有 `origin`：保持不动，只在结果里提示新仓库地址
+- **失败处理**：远端仓库建好但本地关联失败时不回滚远端仓库，错误提示里会给出新仓库地址，本地可手动执行 `git init` / `git remote add origin <仓库地址>`；仓库名已存在、无创建权限、名称不合法会分别给出明确提示
+
 ## 同步语义
 
 - **内容来源**：一律取自 git 索引区（`git cat-file :path`），未暂存的编辑不会进入远端
@@ -140,10 +155,10 @@ node scripts/make-icon.js --background "#0d1117" --out assets/icon-dark.png
 ## 开发
 
 ```bash
-npm test    # node --test，54 个用例，不需要安装依赖
+npm test    # node --test，74 个用例，不需要安装依赖
 ```
 
-测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制按原字节编码、超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）、面板配置的规范化与校验。
+测试覆盖：blob sha 与 `git hash-object` 对齐、索引解析（新增/修改/删除/重命名/未解决冲突）、二进制按原字节编码、超限拒绝、`--name-status -z` 分帧、冲突与 force 路径、5xx 重试 vs 写入阶段不重试、树截断兜底、编排层的空暂存 / 已一致 / 游离 HEAD、代理隧道（明文与 TLS、CONNECT 目标、chunked 响应、407、代理不可达、取消）、面板配置的规范化与校验、创建仓库（请求体、错误映射、校验、本地关联各分支与上游设置）。
 
 ## 目录结构
 
@@ -163,6 +178,7 @@ src/
     proxy-fetch.js      CONNECT 隧道实现，对外给一个 fetch 兼容接口
     panel-config.js     面板表单 ↔ 设置的规范化与校验
     sync-service.js     编排：校验 → 查 sha → 原子提交 → git fetch
+    create-repo.js      编排：创建远端仓库 → 关联本地 git（init / remote add）
   core/errors.js        统一错误类型
 scripts/make-icon.js    图标生成
 test/                   node:test 用例
