@@ -321,7 +321,48 @@ function createGithubClient({
     return err;
   }
 
-  return { getBranchHead, fetchRemoteShas, fetchFileText, syncFiles, getAuthenticatedUser, createRepo };
+  /**
+   * 列出当前授权账号可见的全部仓库（个人、协作者、组织成员），按全名排序。
+   * GitHub 每页最多 100 条，逐页翻到不满一页为止，供克隆时选择。
+   */
+  async function listRepos({ perPage = 100, maxPages = 50 } = {}) {
+    const repos = [];
+    for (let page = 1; page <= maxPages; page += 1) {
+      const url =
+        baseUrl +
+        '/user/repos?affiliation=owner,collaborator,organization_member' +
+        '&sort=full_name&direction=asc&per_page=' +
+        perPage +
+        '&page=' +
+        page;
+      const data = await getJson(url, { stage: 'safe' });
+      const batch = Array.isArray(data) ? data : [];
+      for (const item of batch) {
+        if (!item || !item.name || !item.owner || !item.owner.login) continue;
+        const owner = item.owner.login;
+        repos.push({
+          fullName: item.full_name || owner + '/' + item.name,
+          owner,
+          name: item.name,
+          cloneUrl: item.clone_url || 'https://github.com/' + owner + '/' + item.name + '.git',
+          private: !!item.private,
+          defaultBranch: item.default_branch || '',
+        });
+      }
+      if (batch.length < perPage) break;
+    }
+    return repos;
+  }
+
+  return {
+    getBranchHead,
+    fetchRemoteShas,
+    fetchFileText,
+    syncFiles,
+    getAuthenticatedUser,
+    createRepo,
+    listRepos,
+  };
 }
 
 module.exports = { createGithubClient, API_BASE };

@@ -9,6 +9,7 @@ const { createGithubClient } = require('./core/github-client');
 const { createFetch, resolveProxy } = require('./core/proxy-fetch');
 const { createSyncService } = require('./core/sync-service');
 const { createRepoService, validateRepoName, LICENSE_TEMPLATES } = require('./core/create-repo');
+const { cloneRepoService } = require('./core/clone-repo');
 const { toPanelConfig, normalizeConfig } = require('./core/panel-config');
 const { createPanelProvider } = require('./panel');
 const auth = require('./auth');
@@ -705,6 +706,82 @@ async function panelCreateRepo(input) {
   return { message: result.message };
 }
 
+/* ------------------------------ 克隆仓库 ------------------------------ */
+
+async function listCloneRepos() {
+  const client = await createClient();
+  const repos = await client.listRepos();
+  log.appendLine('读取仓库列表：' + repos.length + ' 个');
+  return repos;
+}
+
+/** 弹出系统目录选择框，返回选中的存放目录；用户取消返回空串 */
+async function chooseCloneDir(current) {
+  let defaultUri;
+  if (current) {
+    defaultUri = vscode.Uri.file(current);
+  } else {
+    const folders = vscode.workspace.workspaceFolders || [];
+    if (folders.length > 0) defaultUri = folders[0].uri;
+  }
+  const picked = await vscode.window.showOpenDialog({
+    canSelectFiles: false,
+    canSelectFolders: true,
+    canSelectMany: false,
+    openLabel: '选择此目录',
+    defaultUri,
+  });
+  if (!picked || picked.length === 0) return '';
+  return picked[0].fsPath;
+}
+
+async function executeCloneRepo({ parentDir, fullName }) {
+  const service = cloneRepoService({ runGit });
+  return vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: '克隆 GitHub 仓库',
+      cancellable: false,
+    },
+    async (progress) => {
+      progress.report({ message: fullName });
+      const result = await service.clone({ parentDir, fullName });
+      log.appendLine(result.message);
+      return result;
+    }
+  );
+}
+
+async function panelCloneRepo(input) {
+  const data = input || {};
+  const result = await executeCloneRepo({ parentDir: data.dir, fullName: data.fullName });
+  return { message: result.message, path: result.path };
+}
+
+async function commandCloneRepo() {
+  const repos = await listCloneRepos();
+  if (repos.length === 0) {
+    vscode.window.showInformationMessage('当前 GitHub 账号下没有可克隆的仓库');
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(
+    repos.map((repo) => ({
+      label: repo.fullName,
+      description: repo.private ? '私有' : '公开',
+      detail: repo.cloneUrl,
+      repo,
+    })),
+    { placeHolder: '选择要克隆的 GitHub 仓库' }
+  );
+  if (!picked) return;
+
+  const dir = await chooseCloneDir('');
+  if (!dir) return;
+
+  const result = await executeCloneRepo({ parentDir: dir, fullName: picked.repo.fullName });
+  vscode.window.showInformationMessage(result.message);
+}
+
 /* ------------------------------ 面板状态 ------------------------------ */
 
 function readPanelConfig() {
@@ -780,6 +857,9 @@ const panelOps = {
   saveConfig: savePanelConfig,
   sync: panelSync,
   createRepo: panelCreateRepo,
+  listRepos: listCloneRepos,
+  chooseCloneDir: (current) => chooseCloneDir(current),
+  cloneRepo: panelCloneRepo,
   check: () => runCheck(),
   showDiff: (path) => runShowDiff({ path }),
   signIn: async () => {
@@ -824,6 +904,7 @@ function activate(context) {
     vscode.commands.registerCommand('githubSync.checkStatus', command(commandCheckStatus)),
     vscode.commands.registerCommand('githubSync.showDiff', command((arg) => runShowDiff({ arg }))),
     vscode.commands.registerCommand('githubSync.createRepo', command(commandCreateRepo)),
+    vscode.commands.registerCommand('githubSync.cloneRepo', command(commandCloneRepo)),
     vscode.commands.registerCommand('githubSync.signIn', command(runSignIn)),
     vscode.commands.registerCommand('githubSync.signOut', command(runSignOut)),
     vscode.commands.registerCommand('githubSync.showOutput', () => log.show(true)),

@@ -79,6 +79,36 @@ function classifyError(err) {
     };
   }
 
+  if (err && err.code === 'clone_dir_missing') {
+    return {
+      ...base,
+      code: 'clone_dir_missing',
+      message: (err && err.message) || '请先选择存储路径',
+      suggestion: '点击「选择存储路径」选择一个已存在的文件夹后重试',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'clone_target_exists') {
+    return {
+      ...base,
+      code: 'clone_target_exists',
+      message: (err && err.message) || '目标目录已存在且不为空',
+      suggestion: '换一个存放目录，或先清理目标位置上的同名目录后再克隆',
+      retryable: false,
+    };
+  }
+
+  if (err && err.code === 'clone_failed') {
+    return {
+      ...base,
+      code: 'clone_failed',
+      message: (err && err.message) || '克隆仓库失败',
+      suggestion: '检查网络与代理设置，确认仓库存在且当前账号有访问权限后重试',
+      retryable: false,
+    };
+  }
+
   if ((err && err.network) || (err && err.code === 'network')) {
     return {
       ...base,

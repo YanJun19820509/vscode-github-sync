@@ -228,6 +228,44 @@ test('fetchFileText 解码 base64 内容', async () => {
   assert.equal(file.text, '远端内容\n');
 });
 
+test('listRepos 分页读取当前账号可见的全部仓库并映射字段', async () => {
+  const page1 =
+    '/user/repos?affiliation=owner,collaborator,organization_member&sort=full_name&direction=asc&per_page=2&page=1';
+  const page2 =
+    '/user/repos?affiliation=owner,collaborator,organization_member&sort=full_name&direction=asc&per_page=2&page=2';
+  const fetchImpl = fakeFetch({
+    [GET(page1)]: jsonResponse([
+      {
+        name: 'a',
+        full_name: 'o/a',
+        owner: { login: 'o' },
+        clone_url: 'https://github.com/o/a.git',
+        private: false,
+        default_branch: 'main',
+      },
+      { name: 'b', full_name: 'o/b', owner: { login: 'o' }, private: true },
+    ]),
+    [GET(page2)]: jsonResponse([
+      {
+        name: 'c',
+        owner: { login: 'org' },
+        clone_url: 'https://github.com/org/c.git',
+        private: false,
+        default_branch: 'master',
+      },
+    ]),
+  });
+
+  const repos = await client(fetchImpl).listRepos({ perPage: 2 });
+
+  assert.deepEqual(repos, [
+    { fullName: 'o/a', owner: 'o', name: 'a', cloneUrl: 'https://github.com/o/a.git', private: false, defaultBranch: 'main' },
+    { fullName: 'o/b', owner: 'o', name: 'b', cloneUrl: 'https://github.com/o/b.git', private: true, defaultBranch: '' },
+    { fullName: 'org/c', owner: 'org', name: 'c', cloneUrl: 'https://github.com/org/c.git', private: false, defaultBranch: 'master' },
+  ]);
+  assert.deepEqual(fetchImpl.calls, [GET(page1), GET(page2)]);
+});
+
 test('缺少 token 时直接拒绝创建客户端', () => {
   assert.throws(() => createGithubClient({ token: '' }), (err) => err.code === 'unauthorized');
 });

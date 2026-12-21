@@ -75,6 +75,12 @@
         "icon": "$(repo-create)"
       },
       {
+        "command": "githubSync.cloneRepo",
+        "title": "克隆 GitHub 仓库",
+        "category": "GitHub 同步",
+        "icon": "$(repo-clone)"
+      },
+      {
         "command": "githubSync.signIn",
         "title": "登录 GitHub",
         "category": "GitHub 同步"

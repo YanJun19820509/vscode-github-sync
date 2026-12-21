@@ -113,6 +113,22 @@ function createPanelProvider({ ops }) {
           post({ type: 'notice', level: 'info', message: result.message });
         });
         return;
+      case 'listRepos':
+        await runAction('listRepos', '读取仓库列表', async () => {
+          post({ type: 'repos', repos: await ops.listRepos() });
+        });
+        return;
+      case 'chooseCloneDir': {
+        const picked = await ops.chooseCloneDir(message.current);
+        if (picked) post({ type: 'cloneDir', path: picked });
+        return;
+      }
+      case 'cloneRepo':
+        await runAction('cloneRepo', '克隆仓库', async () => {
+          const result = await ops.cloneRepo({ fullName: message.fullName, dir: message.dir });
+          post({ type: 'notice', level: 'info', message: result.message });
+        });
+        return;
       case 'signOut':
         await runAction('signOut', '退出登录', async () => {
           const result = await ops.signOut();
@@ -340,6 +356,20 @@ const BODY = [
   '    <div class="small muted">只创建远端仓库并关联本地 origin，不上传本地代码</div>',
   '  </div>',
   '</details>',
+  '<details id="cloneRepoBox">',
+  '  <summary>克隆 GitHub 仓库</summary>',
+  '  <div class="form">',
+  '    <label class="field"><span>选择仓库（当前 GitHub 账号可见的全部仓库）</span>',
+  '      <select id="clone-repo"><option value="">尚未加载仓库列表</option></select>',
+  '    </label>',
+  '    <div class="row">',
+  '      <button id="loadRepos" class="secondary">加载仓库列表</button>',
+  '      <button id="chooseDir" class="secondary">选择存储路径</button>',
+  '    </div>',
+  '    <div id="cloneDir" class="small muted">尚未选择存储路径</div>',
+  '    <div class="row"><button id="cloneRepo">克隆仓库</button></div>',
+  '  </div>',
+  '</details>',
   '<details id="configBox">',
   '  <summary>配置</summary>',
   '  <div class="form">',
@@ -364,12 +394,14 @@ const SCRIPT = `
 const api = acquireVsCodeApi();
 const byId = (id) => document.getElementById(id);
 const CONFIG_KEYS = ['owner', 'repo', 'branch', 'maxFileBytes', 'confirmBranches', 'clientId', 'proxy'];
-const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut', 'usePat', 'savePat', 'createRepo'];
+const LOCKED_BUTTONS = ['refresh', 'sync', 'check', 'diff', 'save', 'signIn', 'signOut', 'usePat', 'savePat', 'createRepo', 'loadRepos', 'chooseDir', 'cloneRepo'];
 
 let state = null;
 let busy = null;
 let configDirty = false;
 let nameTouched = false;
+let cloneDir = '';
+let cloneReposLoaded = false;
 let logCount = 0;
 
 function send(type, payload) {
@@ -423,6 +455,39 @@ function applyBusy() {
   byId('diff').disabled = locked || empty;
   byId('sync').textContent = busy === 'sync' ? '同步中…' : '同步暂存区到远端';
   byId('createRepo').textContent = busy === 'createRepo' ? '创建中…' : '创建仓库';
+  byId('loadRepos').textContent = busy === 'listRepos' ? '读取中…' : '加载仓库列表';
+  const hasRepo = Boolean(byId('clone-repo').value);
+  byId('cloneRepo').textContent = busy === 'cloneRepo' ? '克隆中…' : '克隆仓库';
+  byId('cloneRepo').disabled = locked || !hasRepo || !cloneDir;
+}
+
+function renderCloneRepos(repos) {
+  const select = byId('clone-repo');
+  const previous = select.value;
+  select.textContent = '';
+  const list = repos || [];
+  if (list.length === 0) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = '当前账号下没有可克隆的仓库';
+    select.appendChild(option);
+  } else {
+    for (const repo of list) {
+      const option = document.createElement('option');
+      option.value = repo.fullName;
+      option.textContent = repo.fullName + (repo.private ? '（私有）' : '');
+      select.appendChild(option);
+    }
+    if (previous && list.some((repo) => repo.fullName === previous)) select.value = previous;
+  }
+  cloneReposLoaded = true;
+  applyBusy();
+}
+
+function renderCloneDir(dir) {
+  cloneDir = dir || '';
+  byId('cloneDir').textContent = cloneDir ? '存储路径：' + cloneDir : '尚未选择存储路径';
+  applyBusy();
 }
 
 function appendLog(lines) {
@@ -593,6 +658,17 @@ byId('createRepo').addEventListener('click', () =>
     license: byId('create-license').value,
   })
 );
+byId('loadRepos').addEventListener('click', () => send('listRepos'));
+byId('chooseDir').addEventListener('click', () => send('chooseCloneDir', { current: cloneDir }));
+byId('cloneRepo').addEventListener('click', () =>
+  send('cloneRepo', { fullName: byId('clone-repo').value, dir: cloneDir })
+);
+byId('clone-repo').addEventListener('change', applyBusy);
+byId('cloneRepoBox').addEventListener('toggle', () => {
+  if (byId('cloneRepoBox').open && !cloneReposLoaded && state && state.auth && state.auth.signedIn) {
+    send('listRepos');
+  }
+});
 
 for (const key of CONFIG_KEYS) {
   byId('cfg-' + key).addEventListener('input', () => {
@@ -642,11 +718,19 @@ window.addEventListener('message', (event) => {
       byId('patBox').classList.add('hidden');
       notice('info', message.message);
       break;
+    case 'repos':
+      notice('info', '');
+      renderCloneRepos(message.repos);
+      break;
+    case 'cloneDir':
+      renderCloneDir(message.path);
+      break;
     default:
       break;
   }
 });
 
+renderCloneDir('');
 applyBusy();
 send('ready');
 `;
