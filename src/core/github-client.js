@@ -23,17 +23,20 @@ function createGithubClient({
   baseUrl = API_BASE,
   delays = DEFAULT_DELAYS,
   sleep = defaultSleep,
+  onUnauthorized,
 } = {}) {
   if (!token) {
     throw new AppError('unauthorized', '尚未授权 GitHub：请先执行「GitHub 同步：登录 GitHub」');
   }
+
+  let currentToken = token;
 
   const repoBase = (owner, repo) =>
     baseUrl + '/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo);
 
   function buildHeaders(hasBody) {
     const headers = {
-      Authorization: 'Bearer ' + token,
+      Authorization: 'Bearer ' + currentToken,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
       // GitHub 会拒绝没有 User-Agent 的请求；走代理隧道时不再有 undici 自动补的那个
@@ -92,6 +95,7 @@ function createGithubClient({
 
   async function send(url, { method = 'GET', body, stage = 'safe' } = {}) {
     let attempt = 0;
+    let authRetried = false;
 
     for (;;) {
       attempt += 1;
@@ -112,6 +116,16 @@ function createGithubClient({
 
       if (!res.ok) {
         const err = await httpError(res, url, stage);
+        // 401 时尝试续期一次再重放；写入阶段不重放，避免重复产生远端提交
+        if (err.status === 401 && !authRetried && stage !== 'write' && typeof onUnauthorized === 'function') {
+          authRetried = true;
+          const nextToken = await onUnauthorized();
+          if (nextToken) {
+            currentToken = nextToken;
+            attempt -= 1;
+            continue;
+          }
+        }
         // 429 虽然被分类为不可重试，但紧接着重试只会继续撞限流，因此同样不重试
         const retryable = classifyError(err).retryable;
         if (stage === 'write' || !retryable || attempt > delays.length) throw err;

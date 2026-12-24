@@ -147,11 +147,17 @@ async function createNetworkFetch() {
 }
 
 async function createClient() {
-  const session = await auth.getToken({ context: extContext });
+  const fetchImpl = await createNetworkFetch();
+  const session = await auth.getToken({ context: extContext, fetchImpl });
   log.appendLine(
     'GitHub 凭据来源：' + (session.source === 'vscode-github' ? 'VS Code 内置 GitHub 认证' : '设备授权 token')
   );
-  return createGithubClient({ token: session.token, fetchImpl: await createNetworkFetch() });
+  return createGithubClient({
+    token: session.token,
+    fetchImpl,
+    // 访问令牌在请求途中失效（例如提前过期或已过期很久）时，强制续期一次再重放
+    onUnauthorized: () => auth.forceRefreshToken({ context: extContext, fetchImpl }),
+  });
 }
 
 function createService() {
@@ -564,11 +570,11 @@ async function runShowDiff({ arg, path } = {}) {
 async function logAuthStatus() {
   log.appendLine('—— 授权状态 ——');
   try {
-    const session = await auth.getToken({ context: extContext });
+    const session = await auth.getToken({ context: extContext, fetchFactory: createNetworkFetch });
     const source =
       session.source === 'vscode-github'
         ? 'VS Code 内置 GitHub 认证' + (session.label ? '（@' + session.label + '）' : '')
-        : '已保存的 GitHub token（保存在 SecretStorage，重启窗口后仍有效）';
+        : '已保存的 GitHub token（保存在 SecretStorage，访问令牌到期会自动续期）';
     log.appendLine('已授权：' + source);
     log.appendLine('可用入口：');
     log.appendLine('  侧边栏 GitHub 同步控制面板 —— 同步、比对、差异、配置、授权、日志都在面板里');
@@ -843,7 +849,7 @@ async function getPanelState() {
   }
 
   try {
-    const session = await auth.getToken({ context: extContext });
+    const session = await auth.getToken({ context: extContext, fetchFactory: createNetworkFetch });
     state.auth = { signedIn: true, source: session.source, label: session.label || '' };
   } catch (err) {
     state.auth = { signedIn: false, source: '', label: '' };

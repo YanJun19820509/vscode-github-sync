@@ -339,3 +339,87 @@ test('HTML 错误页持续出现时重试到上限后抛出，且不产生远端
   assert.equal(blobAttempts, 3);
   assert.ok(!fetchImpl.calls.some((call) => call.startsWith('POST ' + API + '/repos/o/r/git/commits')));
 });
+
+test('安全阶段 401 时调用 onUnauthorized 续期并带新 token 重试一次', async () => {
+  let attempts = 0;
+  const authHeaders = [];
+  const fetchImpl = async (url, init) => {
+    attempts += 1;
+    authHeaders.push(init.headers.Authorization);
+    if (attempts === 1) return jsonResponse({ message: 'Bad credentials' }, 401);
+    return jsonResponse({ object: { sha: 'head1' } });
+  };
+  let refreshCalls = 0;
+  const c = createGithubClient({
+    token: 'old',
+    fetchImpl,
+    delays: [0, 0],
+    sleep: async () => {},
+    onUnauthorized: async () => {
+      refreshCalls += 1;
+      return 'new';
+    },
+  });
+
+  const head = await c.getBranchHead('o', 'r', 'main');
+  assert.equal(head, 'head1');
+  assert.equal(refreshCalls, 1);
+  assert.equal(attempts, 2);
+  assert.deepEqual(authHeaders, ['Bearer old', 'Bearer new']);
+});
+
+test('401 且无法续期时抛出 unauthorized，不重试', async () => {
+  let attempts = 0;
+  const fetchImpl = async () => {
+    attempts += 1;
+    return jsonResponse({ message: 'Bad credentials' }, 401);
+  };
+  let refreshCalls = 0;
+  const c = createGithubClient({
+    token: 'old',
+    fetchImpl,
+    delays: [0, 0],
+    sleep: async () => {},
+    onUnauthorized: async () => {
+      refreshCalls += 1;
+      return null;
+    },
+  });
+
+  await assert.rejects(c.getBranchHead('o', 'r', 'main'), (err) => err.status === 401);
+  assert.equal(refreshCalls, 1);
+  assert.equal(attempts, 1);
+});
+
+test('写入阶段 401 不触发续期重放，避免重复产生提交', async () => {
+  let refreshCalls = 0;
+  const fetchImpl = fakeFetch({
+    [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
+    [POST('/repos/o/r/git/commits')]: jsonResponse({ message: 'Bad credentials' }, 401),
+  });
+  const c = createGithubClient({
+    token: 'old',
+    fetchImpl,
+    delays: [0, 0],
+    sleep: async () => {},
+    onUnauthorized: async () => {
+      refreshCalls += 1;
+      return 'new';
+    },
+  });
+
+  await assert.rejects(
+    c.syncFiles({
+      owner: 'o',
+      repo: 'r',
+      branch: 'main',
+      message: 'msg',
+      files: [{ path: 'a.txt', deleted: true, baseSha: 'x' }],
+      force: true,
+    }),
+    (err) => err.status === 401
+  );
+  assert.equal(refreshCalls, 0);
+});

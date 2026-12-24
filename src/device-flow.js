@@ -9,6 +9,8 @@ const SLOW_DOWN_STEP_SEC = 5;
 const ERROR_HINTS = {
   expired_token: '设备码已过期，请重新发起设备授权。',
   access_denied: '你在 GitHub 上拒绝了授权，请重新发起并点击 Authorize。',
+  invalid_grant: '续期凭证已失效或已被撤销，请重新执行设备授权。',
+  bad_refresh_token: '续期凭证无效，请重新执行设备授权。',
   device_flow_disabled: '这个 OAuth App 未启用 Device Flow，请在 OAuth App 设置中开启后重试。',
   incorrect_client_credentials: 'Client ID 无效：检查设置 githubSync.clientId（留空则用内置默认值），或确认该 OAuth App 已启用 Device Flow。',
   'Not Found': 'Client ID 无效：GitHub 找不到这个 OAuth App，检查设置 githubSync.clientId 或改用内置默认值。',
@@ -125,4 +127,23 @@ async function waitForToken({
   }
 }
 
-module.exports = { requestDeviceCode, waitForToken, ERROR_HINTS };
+/**
+ * 用 refresh token 换新的 access token（同时轮换 refresh token）。
+ * 设备授权来源的令牌不需要 client secret，只带 client_id 即可。
+ */
+async function refreshAccessToken({ clientId, refreshToken, fetchImpl = globalThis.fetch }) {
+  if (!refreshToken) throw makeError('invalid_grant');
+  const data = await postForm(
+    TOKEN_URL,
+    {
+      client_id: clientId,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    },
+    fetchImpl
+  );
+  if (data.access_token) return data;
+  throw makeError(data.error || 'unknown', data.error_description);
+}
+
+module.exports = { requestDeviceCode, waitForToken, refreshAccessToken, ERROR_HINTS };

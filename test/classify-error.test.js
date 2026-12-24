@@ -37,3 +37,41 @@ test('未知错误保留原始信息', () => {
   assert.equal(info.message, 'boom');
   assert.equal(info.retryable, false);
 });
+
+test('建仓相关错误码给出独立文案，不落到同步错误的通用提示', () => {
+  const exists = classifyError(new AppError('repo_already_exists', 'x', { status: 422 }));
+  assert.equal(exists.code, 'repo_already_exists');
+  assert.match(exists.message, /已存在/);
+  assert.equal(exists.retryable, false);
+
+  const forbidden = classifyError(new AppError('repo_create_forbidden', 'x', { status: 403 }));
+  assert.equal(forbidden.code, 'repo_create_forbidden');
+  assert.match(forbidden.message, /创建仓库/);
+
+  const validation = classifyError(new AppError('repo_create_validation', '创建仓库失败：参数非法', { status: 422 }));
+  assert.equal(validation.code, 'repo_create_validation');
+  assert.match(validation.message, /参数非法/);
+
+  const invalidName = classifyError(new AppError('invalid_repo_name', '仓库名不合法'));
+  assert.equal(invalidName.code, 'invalid_repo_name');
+  assert.match(invalidName.suggestion, /字母、数字/);
+
+  const noWorkspace = classifyError(new AppError('no_workspace', '没有打开工作区文件夹'));
+  assert.equal(noWorkspace.code, 'no_workspace');
+  assert.match(noWorkspace.suggestion, /打开/);
+
+  const visibility = classifyError(new AppError('invalid_repo_visibility', '可见性只能是 private 或 public'));
+  assert.equal(visibility.code, 'invalid_repo_visibility');
+  assert.match(visibility.message, /private/);
+});
+
+test('远端已建但本地关联失败时保留原始说明并给出手动处理建议', () => {
+  const info = classifyError(
+    new AppError('repo_created_local_failed', '远端仓库已创建（https://github.com/o/r），但本地初始化 git 失败', {
+      repo: { owner: 'o', name: 'r', url: 'https://github.com/o/r' },
+    })
+  );
+  assert.equal(info.code, 'repo_created_local_failed');
+  assert.match(info.message, /远端仓库已创建/);
+  assert.match(info.suggestion, /git remote add origin/);
+});
