@@ -40,13 +40,13 @@ function client(fetchImpl) {
 const REF = '/repos/o/r/git/ref/heads/main';
 const TREE = '/repos/o/r/git/trees/head1?recursive=1';
 
-test('syncFiles 走 blob → tree → commit → 更新 ref，只产生一个提交', async () => {
+test('syncFiles 逐文件独立提交：单文件走复核远端 sha → blob → tree → commit → 更新 ref', async () => {
   let treeBody;
   let patchBody;
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
-    [GET(TREE)]: jsonResponse({ tree: [{ path: 'a.txt', type: 'blob', sha: 'remoteA' }], truncated: false }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
     [POST('/repos/o/r/git/blobs')]: jsonResponse({ sha: 'blobNew' }),
     [POST('/repos/o/r/git/trees')]: (init) => {
       treeBody = JSON.parse(init.body);
@@ -67,20 +67,31 @@ test('syncFiles 走 blob → tree → commit → 更新 ref，只产生一个提
     files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'remoteA' }],
   });
 
-  assert.equal(result.commitSha, 'commitNew');
-  assert.deepEqual(result.results, [{ path: 'a.txt', status: 'success', blobSha: 'blobNew' }]);
+  assert.deepEqual(result.results, [
+    { path: 'a.txt', status: 'success', commitSha: 'commitNew', blobSha: 'blobNew', deleted: false },
+  ]);
   assert.deepEqual(treeBody, {
     base_tree: 'treeBase',
     tree: [{ path: 'a.txt', mode: '100644', type: 'blob', sha: 'blobNew' }],
   });
   assert.deepEqual(patchBody, { sha: 'commitNew', force: false });
-  assert.equal(fetchImpl.calls.filter((call) => call.startsWith(POST('/repos/o/r/git/commits'))).length, 1);
+  assert.equal(fetchImpl.calls.filter((call) => call === GET(REF)).length, 1);
+  assert.equal(fetchImpl.calls.filter((call) => call === GET('/repos/o/r/git/commits/head1')).length, 1);
 });
 
-test('baseSha 与远端不一致时返回冲突且不产生任何写入', async () => {
+test('本地内容与远端完全一致时照常提交，不跳过', async () => {
+  let commits = 0;
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
-    [GET(TREE)]: jsonResponse({ tree: [{ path: 'a.txt', type: 'blob', sha: 'remoteA' }], truncated: false }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'sameSha' }),
+    [POST('/repos/o/r/git/blobs')]: jsonResponse({ sha: 'sameSha' }),
+    [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
+    [POST('/repos/o/r/git/commits')]: () => {
+      commits += 1;
+      return jsonResponse({ sha: 'commitNew' });
+    },
+    [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
   });
 
   const result = await client(fetchImpl).syncFiles({
@@ -88,19 +99,69 @@ test('baseSha 与远端不一致时返回冲突且不产生任何写入', async 
     repo: 'r',
     branch: 'main',
     message: 'msg',
-    files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'stale' }],
+    files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'sameSha' }],
   });
 
-  assert.equal(result.status, 'conflict');
-  assert.deepEqual(result.conflicts, [{ path: 'a.txt', baseSha: 'stale', remoteSha: 'remoteA' }]);
-  assert.ok(!fetchImpl.calls.some((call) => call.startsWith('POST ')));
+  assert.equal(commits, 1);
+  assert.equal(result.results[0].status, 'success');
 });
 
-test('force 为 true 时跳过 baseSha 复核直接写入', async () => {
+test('两个文件各自产生一个提交，后一个提交以上一个提交为基底', async () => {
+  const commits = [];
+  const trees = [];
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
-    [POST('/repos/o/r/git/blobs')]: jsonResponse({ sha: 'blobNew' }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [GET('/repos/o/r/contents/b.txt?ref=commit1')]: jsonResponse({ sha: 'remoteB' }),
+    [POST('/repos/o/r/git/blobs')]: (init) => {
+      const body = JSON.parse(init.body);
+      return jsonResponse({ sha: body.content === 'aGVsbG8=' ? 'blobA' : 'blobB' });
+    },
+    [POST('/repos/o/r/git/trees')]: (init) => {
+      trees.push(JSON.parse(init.body));
+      return jsonResponse({ sha: 'tree' + trees.length });
+    },
+    [POST('/repos/o/r/git/commits')]: (init) => {
+      commits.push(JSON.parse(init.body));
+      return jsonResponse({ sha: 'commit' + commits.length });
+    },
+    [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
+  });
+
+  const result = await client(fetchImpl).syncFiles({
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+    files: [
+      { path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'remoteA' },
+      { path: 'b.txt', contentBase64: 'd29ybGQ=', baseSha: 'remoteB' },
+    ],
+  });
+
+  assert.deepEqual(commits, [
+    { message: 'msg', tree: 'tree1', parents: ['head1'] },
+    { message: 'msg', tree: 'tree2', parents: ['commit1'] },
+  ]);
+  assert.equal(trees[1].base_tree, 'tree1');
+  assert.deepEqual(
+    result.results.map((item) => [item.path, item.status, item.commitSha]),
+    [
+      ['a.txt', 'success', 'commit1'],
+      ['b.txt', 'success', 'commit2'],
+    ]
+  );
+  assert.equal(fetchImpl.calls.filter((call) => call === GET(REF)).length, 1);
+});
+
+test('baseSha 与远端不一致的文件返回冲突且不写入，其余文件继续', async () => {
+  const fetchImpl = fakeFetch({
+    [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [GET('/repos/o/r/contents/b.txt?ref=head1')]: jsonResponse({ sha: 'remoteB' }),
+    [POST('/repos/o/r/git/blobs')]: jsonResponse({ sha: 'blobB' }),
     [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
     [POST('/repos/o/r/git/commits')]: jsonResponse({ sha: 'commitNew' }),
     [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
@@ -111,20 +172,25 @@ test('force 为 true 时跳过 baseSha 复核直接写入', async () => {
     repo: 'r',
     branch: 'main',
     message: 'msg',
-    files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'stale' }],
-    force: true,
+    files: [
+      { path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'stale' },
+      { path: 'b.txt', contentBase64: 'd29ybGQ=', baseSha: 'remoteB' },
+    ],
   });
 
-  assert.equal(result.commitSha, 'commitNew');
-  assert.ok(!fetchImpl.calls.some((call) => call.includes('recursive=1')));
+  assert.deepEqual(result.results[0], { path: 'a.txt', status: 'conflict', baseSha: 'stale', remoteSha: 'remoteA' });
+  assert.equal(result.results[1].status, 'success');
+  assert.equal(result.results[1].commitSha, 'commitNew');
+  assert.equal(fetchImpl.calls.filter((call) => call === POST('/repos/o/r/git/blobs')).length, 1);
+  assert.equal(fetchImpl.calls.filter((call) => call.startsWith(PATCH('/repos/o/r/git/refs/heads/main'))).length, 1);
 });
 
-test('删除项在 tree 中以 sha: null 表达，不创建 blob', async () => {
+test('删除项在 tree 中以 sha: null 表达，不创建 blob，仍产生提交', async () => {
   let treeBody;
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
-    [GET(TREE)]: jsonResponse({ tree: [{ path: 'gone.txt', type: 'blob', sha: 'remoteGone' }], truncated: false }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/gone.txt?ref=head1')]: jsonResponse({ sha: 'remoteGone' }),
     [POST('/repos/o/r/git/trees')]: (init) => {
       treeBody = JSON.parse(init.body);
       return jsonResponse({ sha: 'treeNew' });
@@ -142,16 +208,93 @@ test('删除项在 tree 中以 sha: null 表达，不创建 blob', async () => {
   });
 
   assert.deepEqual(treeBody.tree, [{ path: 'gone.txt', mode: '100644', type: 'blob', sha: null }]);
-  assert.deepEqual(result.results, [{ path: 'gone.txt', status: 'success', deleted: true }]);
+  assert.deepEqual(result.results, [
+    { path: 'gone.txt', status: 'success', commitSha: 'commitNew', blobSha: null, deleted: true },
+  ]);
   assert.ok(!fetchImpl.calls.some((call) => call.includes('/git/blobs')));
+});
+
+test('单个文件写入失败（非全局错误）标记该文件失败，其余文件继续', async () => {
+  let blobCalls = 0;
+  const fetchImpl = fakeFetch({
+    [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [GET('/repos/o/r/contents/b.txt?ref=head1')]: jsonResponse({ sha: 'remoteB' }),
+    [POST('/repos/o/r/git/blobs')]: (init) => {
+      blobCalls += 1;
+      const body = JSON.parse(init.body);
+      if (body.content === 'aGVsbG8=') return jsonResponse({ message: 'boom' }, 502);
+      return jsonResponse({ sha: 'blobB' });
+    },
+    [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
+    [POST('/repos/o/r/git/commits')]: jsonResponse({ sha: 'commitNew' }),
+    [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
+  });
+
+  const result = await client(fetchImpl).syncFiles({
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+    files: [
+      { path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'remoteA' },
+      { path: 'b.txt', contentBase64: 'd29ybGQ=', baseSha: 'remoteB' },
+    ],
+  });
+
+  assert.equal(result.results[0].path, 'a.txt');
+  assert.equal(result.results[0].status, 'error');
+  assert.match(result.results[0].message, /上传失败/);
+  assert.equal(result.results[1].status, 'success');
+  assert.equal(result.results[1].commitSha, 'commitNew');
+  assert.equal(blobCalls, 4);
+});
+
+test('全局错误（403）立即中止并携带已写入的逐文件结果', async () => {
+  const fetchImpl = fakeFetch({
+    [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
+    [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [GET('/repos/o/r/contents/b.txt?ref=commit1')]: jsonResponse({ sha: 'remoteB' }),
+    [POST('/repos/o/r/git/blobs')]: (init) => {
+      const body = JSON.parse(init.body);
+      if (body.content === 'aGVsbG8=') return jsonResponse({ sha: 'blobA' });
+      return jsonResponse({ message: 'Resource not accessible by integration' }, 403);
+    },
+    [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'tree1' }),
+    [POST('/repos/o/r/git/commits')]: jsonResponse({ sha: 'commit1' }),
+    [PATCH('/repos/o/r/git/refs/heads/main')]: jsonResponse({}),
+  });
+
+  await assert.rejects(
+    client(fetchImpl).syncFiles({
+      owner: 'o',
+      repo: 'r',
+      branch: 'main',
+      message: 'msg',
+      files: [
+        { path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'remoteA' },
+        { path: 'b.txt', contentBase64: 'd29ybGQ=', baseSha: 'remoteB' },
+      ],
+    }),
+    (err) => {
+      assert.equal(err.status, 403);
+      assert.deepEqual(err.syncProgress, {
+        path: 'b.txt',
+        results: [{ path: 'a.txt', status: 'success', commitSha: 'commit1', blobSha: 'blobA', deleted: false }],
+      });
+      return true;
+    }
+  );
 });
 
 test('树被截断时退回逐文件查 sha', async () => {
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
     [GET(TREE)]: jsonResponse({ tree: [], truncated: true }),
-    [GET('/repos/o/r/contents/a.txt?ref=main')]: jsonResponse({ sha: 'remoteA' }),
-    [GET('/repos/o/r/contents/b.txt?ref=main')]: jsonResponse({ message: 'Not Found' }, 404),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [GET('/repos/o/r/contents/b.txt?ref=head1')]: jsonResponse({ message: 'Not Found' }, 404),
   });
 
   const results = await client(fetchImpl).fetchRemoteShas({
@@ -178,7 +321,7 @@ test('分支不存在时给出 branch_not_found', async () => {
   );
 });
 
-test('5xx 在安全阶段重试，写入阶段不重试', async () => {
+test('5xx 在安全阶段重试；写阶段不重试，该文件标记失败', async () => {
   let attempts = 0;
   const flaky = async () => {
     attempts += 1;
@@ -193,6 +336,7 @@ test('5xx 在安全阶段重试，写入阶段不重试', async () => {
   const writeFetch = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/gone.txt?ref=head1')]: jsonResponse({ sha: 'remoteGone' }),
     [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
     [POST('/repos/o/r/git/commits')]: () => {
       writeAttempts += 1;
@@ -200,18 +344,15 @@ test('5xx 在安全阶段重试，写入阶段不重试', async () => {
     },
   });
 
-  await assert.rejects(
-    client(writeFetch).syncFiles({
-      owner: 'o',
-      repo: 'r',
-      branch: 'main',
-      message: 'msg',
-      files: [{ path: 'gone.txt', deleted: true, baseSha: 'x' }],
-      force: true,
-    }),
-    (err) => err.status === 502
-  );
+  const result = await client(writeFetch).syncFiles({
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+    files: [{ path: 'gone.txt', deleted: true, baseSha: 'remoteGone' }],
+  });
   assert.equal(writeAttempts, 1);
+  assert.equal(result.results[0].status, 'error');
 });
 
 test('fetchFileText 解码 base64 内容', async () => {
@@ -286,8 +427,8 @@ function htmlResponse(status = 400) {
 function syncRoutes(blobHandler) {
   return {
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
-    [GET(TREE)]: jsonResponse({ tree: [], truncated: false }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: null }),
     [POST('/repos/o/r/git/blobs')]: blobHandler,
     [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
     [POST('/repos/o/r/git/commits')]: jsonResponse({ sha: 'commitNew' }),
@@ -313,10 +454,11 @@ test('blob 上传收到 HTML 400 时按传输层故障重试，第二次成功',
   });
 
   assert.equal(blobAttempts, 2);
-  assert.equal(result.commitSha, 'commitNew');
+  assert.equal(result.results[0].status, 'success');
+  assert.equal(result.results[0].commitSha, 'commitNew');
 });
 
-test('HTML 错误页持续出现时重试到上限后抛出，且不产生远端提交', async () => {
+test('HTML 错误页持续出现时重试到上限后标记该文件失败，不产生远端提交', async () => {
   let blobAttempts = 0;
   const fetchImpl = fakeFetch(
     syncRoutes(() => {
@@ -325,18 +467,17 @@ test('HTML 错误页持续出现时重试到上限后抛出，且不产生远端
     })
   );
 
-  await assert.rejects(
-    client(fetchImpl).syncFiles({
-      owner: 'o',
-      repo: 'r',
-      branch: 'main',
-      message: 'msg',
-      files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: null }],
-    }),
-    (err) => err.code === 'invalid_response'
-  );
+  const result = await client(fetchImpl).syncFiles({
+    owner: 'o',
+    repo: 'r',
+    branch: 'main',
+    message: 'msg',
+    files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: null }],
+  });
 
   assert.equal(blobAttempts, 3);
+  assert.equal(result.results[0].status, 'error');
+  assert.equal(result.results[0].code, 'invalid_response');
   assert.ok(!fetchImpl.calls.some((call) => call.startsWith('POST ' + API + '/repos/o/r/git/commits')));
 });
 
@@ -391,11 +532,13 @@ test('401 且无法续期时抛出 unauthorized，不重试', async () => {
   assert.equal(attempts, 1);
 });
 
-test('写入阶段 401 不触发续期重放，避免重复产生提交', async () => {
+test('写入阶段 401 不触发续期重放，按全局错误中止并携带已写入结果', async () => {
   let refreshCalls = 0;
   const fetchImpl = fakeFetch({
     [GET(REF)]: jsonResponse({ object: { sha: 'head1' } }),
     [GET('/repos/o/r/git/commits/head1')]: jsonResponse({ tree: { sha: 'treeBase' } }),
+    [GET('/repos/o/r/contents/a.txt?ref=head1')]: jsonResponse({ sha: 'remoteA' }),
+    [POST('/repos/o/r/git/blobs')]: jsonResponse({ sha: 'blobNew' }),
     [POST('/repos/o/r/git/trees')]: jsonResponse({ sha: 'treeNew' }),
     [POST('/repos/o/r/git/commits')]: jsonResponse({ message: 'Bad credentials' }, 401),
   });
@@ -416,10 +559,9 @@ test('写入阶段 401 不触发续期重放，避免重复产生提交', async 
       repo: 'r',
       branch: 'main',
       message: 'msg',
-      files: [{ path: 'a.txt', deleted: true, baseSha: 'x' }],
-      force: true,
+      files: [{ path: 'a.txt', contentBase64: 'aGVsbG8=', baseSha: 'remoteA' }],
     }),
-    (err) => err.status === 401
+    (err) => err.status === 401 && err.syncProgress && err.syncProgress.path === 'a.txt'
   );
   assert.equal(refreshCalls, 0);
 });
