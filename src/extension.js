@@ -273,37 +273,7 @@ async function confirmBranch(target) {
   return ok === '继续';
 }
 
-/** 冲突后按用户选择覆盖远端：跳过 baseSha 复核，整批重写一次 */
-async function resolveConflict(result, target, message) {
-  if (result.status !== 'conflict') return result;
-
-  const conflicts = result.results.filter((item) => item.status === 'conflict');
-  log.appendLine('冲突文件：' + conflicts.map((item) => item.path + '（远端 ' + shortSha(item.remoteSha) + '）').join('，'));
-
-  const picked = await vscode.window.showWarningMessage(
-    '有 ' + conflicts.length + ' 个文件在远端已被改动，整批未写入。',
-    { modal: true },
-    '覆盖远端',
-    '查看详情'
-  );
-  if (picked === '查看详情') {
-    log.show(true);
-    return null;
-  }
-  if (picked !== '覆盖远端') return null;
-
-  const ok = await vscode.window.showWarningMessage(
-    '覆盖会丢弃远端这些文件的最新内容，确认继续？',
-    { modal: true },
-    '确认覆盖'
-  );
-  if (ok !== '确认覆盖') return null;
-
-  log.appendLine('用户选择覆盖远端，跳过 baseSha 复核重新写入');
-  return createService().syncStaged({ ...target, message, force: true });
-}
-
-/** 真正执行同步（含冲突交互），命令与面板共用；用户中途取消返回 null */
+/** 真正执行同步，命令与面板共用 */
 async function executeSync({ repo, target, message }) {
   inFlight = true;
   refreshStatusBar(repo);
@@ -316,8 +286,7 @@ async function executeSync({ repo, target, message }) {
       },
       async (progress) => {
         progress.report({ message: target.owner + '/' + target.repo + '@' + target.branch });
-        const first = await createService().syncStaged({ ...target, message });
-        return resolveConflict(first, target, message);
+        return createService().syncStaged({ ...target, message });
       }
     );
   } finally {
@@ -327,66 +296,73 @@ async function executeSync({ repo, target, message }) {
   }
 }
 
+function itemLine(item) {
+  if (item.status === 'success') {
+    const action = item.deleted ? '删除' : '写入';
+    if (item.alreadyAbsent) return action + '（远端已无此文件）';
+    return action + (item.commitSha ? ' | 提交 ' + shortSha(item.commitSha) : '');
+  }
+  if (item.status === 'conflict') {
+    return '冲突 | 本地 ' + shortSha(item.localSha) + ' | 远端 ' + shortSha(item.remoteSha);
+  }
+  if (item.status === 'rejected') return '拒绝 | ' + (item.message || item.reason || '');
+  if (item.status === 'error') return '失败 | ' + (item.message || item.reason || '');
+  return '跳过 | ' + (item.message || item.reason || '');
+}
+
+function resultCounts(results) {
+  const list = results || [];
+  return {
+    total: list.length,
+    successCount: list.filter((item) => item.status === 'success').length,
+    commitCount: list.filter((item) => item.commitSha).length,
+  };
+}
+
+function fetchNoteOf(result) {
+  return result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+}
+
 function writeResultLog(result) {
+  const results = result.results || [];
   if (result.status === 'empty') {
     log.appendLine(result.message);
+    for (const item of results) log.appendLine('  ' + item.path + ' | ' + itemLine(item));
     return;
   }
 
-  if (result.status === 'rejected' || result.status === 'error') {
-    log.appendLine('整批未写入：' + result.message);
-    for (const item of result.results) {
-      if (item.status === 'skipped') continue;
-      log.appendLine('  ' + item.path + ' | ' + item.status + ' | ' + (item.message || item.reason || ''));
-    }
-    return;
+  for (const item of results) {
+    log.appendLine('  ' + item.path + ' | ' + itemLine(item));
   }
 
-  const commit = shortSha(result.commitSha);
-  for (const item of result.results) {
-    log.appendLine('  ' + item.path + ' | ' + (item.deleted ? '删除' : '写入') + (item.alreadyAbsent ? '（远端已无此文件）' : ''));
-  }
-
-  const fetchNote =
-    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+  const counts = resultCounts(results);
   log.appendLine(
-    '已写入 ' +
-      result.owner +
-      '/' +
-      result.repo +
-      '@' +
-      result.branch +
-      '，提交 ' +
-      commit +
-      '（' +
-      result.results.length +
-      ' 个文件）' +
-      fetchNote
+    result.message +
+      '（成功 ' + counts.successCount + ' / ' + counts.total + ' 个文件，' + counts.commitCount + ' 个提交）' +
+      fetchNoteOf(result)
   );
 }
 
 function resultNotice(result) {
   if (result.status === 'empty') return { level: 'info', text: result.message };
-  if (result.status === 'rejected' || result.status === 'error') {
+
+  const results = result.results || [];
+  const counts = resultCounts(results);
+  const where = result.owner + '/' + result.repo + '@' + result.branch;
+
+  if (result.status === 'partial') {
+    return {
+      level: 'warning',
+      text: '部分成功：已写入 ' + counts.successCount + ' / ' + counts.total + ' 个文件（' + where + '），其余文件见输出面板',
+    };
+  }
+  if (result.status === 'error') {
     return { level: 'warning', text: result.message + '，详情见输出面板' };
   }
-  const fetchNote =
-    result.gitFetch && result.gitFetch.ok === false ? '；git fetch 失败：' + result.gitFetch.message : '';
+
   return {
     level: result.gitFetch && result.gitFetch.ok === false ? 'warning' : 'info',
-    text:
-      '已写入 ' +
-      result.owner +
-      '/' +
-      result.repo +
-      '@' +
-      result.branch +
-      '，提交 ' +
-      shortSha(result.commitSha) +
-      '（' +
-      result.results.length +
-      ' 个文件）' +
-      fetchNote,
+    text: '已写入 ' + where + '：' + counts.successCount + ' 个文件，' + counts.commitCount + ' 个提交' + fetchNoteOf(result),
   };
 }
 
@@ -394,7 +370,7 @@ function reportResult(result) {
   writeResultLog(result);
   const notice = resultNotice(result);
   if (notice.level === 'warning') {
-    if (result.status === 'rejected' || result.status === 'error') log.show(true);
+    if (result.status === 'partial' || result.status === 'error') log.show(true);
     vscode.window.showWarningMessage(notice.text);
     return;
   }
@@ -411,7 +387,6 @@ function toPanelResult(result) {
     owner: result.owner,
     repo: result.repo,
     branch: result.branch,
-    commitSha: result.commitSha || null,
     fetchNote,
     files: (result.results || []).map((item) => ({
       path: item.path,
@@ -420,6 +395,7 @@ function toPanelResult(result) {
       alreadyAbsent: !!item.alreadyAbsent,
       localSha: item.localSha || null,
       remoteSha: item.remoteSha || null,
+      commitSha: item.commitSha || null,
       note: item.message || item.reason || '',
     })),
   };
