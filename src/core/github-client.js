@@ -1,5 +1,5 @@
 const { AppError } = require('./errors');
-const { classifyError } = require('./classify-error');
+const { classifyError, isGlobalError } = require('./classify-error');
 
 const API_BASE = 'https://api.github.com';
 const DEFAULT_DELAYS = [500, 1000];
@@ -162,8 +162,8 @@ function createGithubClient({
   }
 
   /** 逐路径查远端 sha（树被截断时的兜底）；路径不存在返回 null */
-  async function fetchOneSha({ owner, repo, branch, path }) {
-    const url = repoBase(owner, repo) + '/contents/' + encodeSegments(path) + '?ref=' + encodeURIComponent(branch);
+  async function fetchOneSha({ owner, repo, ref, path }) {
+    const url = repoBase(owner, repo) + '/contents/' + encodeSegments(path) + '?ref=' + encodeURIComponent(ref);
     try {
       const data = await getJson(url, { stage: 'safe' });
       return data && data.sha ? data.sha : null;
@@ -175,13 +175,11 @@ function createGithubClient({
   }
 
   /**
-   * 批量查远端文件 sha。
-   * 优先用一次 `git/trees?recursive=1` 拿整棵树（比逐文件 Contents 请求省配额），
-   * 仓库文件过多导致返回被截断时退回逐文件查询。
+   * 在指定 ref（分支名或提交 sha）的递归树里查这些路径的 blob sha。
+   * 仓库文件过多导致树被截断时退回逐文件 Contents 查询。
    */
-  async function fetchRemoteShas({ owner, repo, branch, paths }) {
-    const headSha = await getBranchHead(owner, repo, branch);
-    const tree = await getJson(repoBase(owner, repo) + '/git/trees/' + headSha + '?recursive=1', { stage: 'safe' });
+  async function fetchTreeShas({ owner, repo, ref, paths }) {
+    const tree = await getJson(repoBase(owner, repo) + '/git/trees/' + ref + '?recursive=1', { stage: 'safe' });
 
     if (!tree || tree.truncated !== true) {
       const shas = new Map();
@@ -193,9 +191,15 @@ function createGithubClient({
 
     const results = [];
     for (const path of paths) {
-      results.push({ path, sha: await fetchOneSha({ owner, repo, branch, path }) });
+      results.push({ path, sha: await fetchOneSha({ owner, repo, ref, path }) });
     }
     return results;
+  }
+
+  /** 批量查远端文件 sha（以分支当前最新提交为 ref） */
+  async function fetchRemoteShas({ owner, repo, branch, paths }) {
+    const headSha = await getBranchHead(owner, repo, branch);
+    return fetchTreeShas({ owner, repo, ref: headSha, paths });
   }
 
   /** 取远端文件文本内容，用于与本地索引内容做差异对比 */
@@ -208,62 +212,53 @@ function createGithubClient({
     return { sha: (data && data.sha) || null, text };
   }
 
+  /** 读取当前分支 head 与它的 tree sha，作为第一个文件的提交基底 */
+  async function readHead({ owner, repo, branch }) {
+    const sha = await getBranchHead(owner, repo, branch);
+    const commit = await getJson(repoBase(owner, repo) + '/git/commits/' + sha, { stage: 'safe' });
+    return { sha, treeSha: commit.tree.sha };
+  }
+
+  /** 上传单个文件的 blob，失败时把文件大小信息补进错误消息 */
+  async function uploadBlob({ owner, repo, file }) {
+    try {
+      const blob = await getJson(repoBase(owner, repo) + '/git/blobs', {
+        method: 'POST',
+        body: { content: file.contentBase64, encoding: 'base64' },
+        stage: 'safe',
+      });
+      return blob.sha;
+    } catch (err) {
+      const content = String(file.contentBase64 || '');
+      const bytes = Buffer.from(content, 'base64').length;
+      err.message =
+        '文件 ' + file.path + '（' + bytes + ' 字节，base64 ' + content.length + ' 字符）上传失败：' + err.message;
+      throw err;
+    }
+  }
+
   /**
-   * 用 Git Data API 组织一次原子提交：blob → tree(base_tree) → commit → 更新分支引用。
-   * 删除项在 tree 中以 sha: null 表达，与写入项同属一个提交。
-   * force 为 true 时跳过写入前的 baseSha 复核（覆盖远端），用于用户明确确认后的重试。
+   * 写入单个文件：复核远端同路径 sha → 上传 blob（删除项跳过）→ 以当前 head 的 tree 为 base 组装 tree
+   * → 创建 commit → 更新分支引用；成功后把 head 推进到新提交，供下一个文件作为基底。
    */
-  async function syncFiles({ owner, repo, branch, message, files, force = false }) {
-    const headSha = await getBranchHead(owner, repo, branch);
+  async function writeOneFile({ owner, repo, branch, message, head, file }) {
+    const remoteSha = await fetchOneSha({ owner, repo, ref: head.sha, path: file.path });
+    const baseSha = file.baseSha || null;
+    if (baseSha !== remoteSha) return { path: file.path, status: 'conflict', baseSha, remoteSha };
 
-    if (!force) {
-      const current = await fetchRemoteShas({ owner, repo, branch, paths: files.map((file) => file.path) });
-      const currentShas = new Map(current.map((item) => [item.path, item.sha]));
-      const conflicts = [];
-      for (const file of files) {
-        const remoteSha = currentShas.has(file.path) ? currentShas.get(file.path) : null;
-        const baseSha = file.baseSha || null;
-        if (baseSha !== remoteSha) conflicts.push({ path: file.path, baseSha, remoteSha });
-      }
-      if (conflicts.length > 0) return { status: 'conflict', conflicts };
-    }
-
-    const headCommit = await getJson(repoBase(owner, repo) + '/git/commits/' + headSha, { stage: 'safe' });
-
-    const entries = [];
-    const results = [];
-    for (const file of files) {
-      if (file.deleted) {
-        entries.push({ path: file.path, mode: '100644', type: 'blob', sha: null });
-        results.push({ path: file.path, status: 'success', deleted: true });
-        continue;
-      }
-      let blob;
-      try {
-        blob = await getJson(repoBase(owner, repo) + '/git/blobs', {
-          method: 'POST',
-          body: { content: file.contentBase64, encoding: 'base64' },
-          stage: 'safe',
-        });
-      } catch (err) {
-        const bytes = Buffer.from(String(file.contentBase64 || ''), 'base64').length;
-        err.message = '文件 ' + file.path + '（' + bytes + ' 字节，base64 ' + String(file.contentBase64 || '').length + ' 字符）上传失败：' + err.message;
-        throw err;
-      }
-      entries.push({ path: file.path, mode: '100644', type: 'blob', sha: blob.sha });
-      results.push({ path: file.path, status: 'success', blobSha: blob.sha });
-    }
+    const blobSha = file.deleted ? null : await uploadBlob({ owner, repo, file });
+    const entry = { path: file.path, mode: '100644', type: 'blob', sha: blobSha };
 
     const tree = await getJson(repoBase(owner, repo) + '/git/trees', {
       method: 'POST',
-      body: { base_tree: headCommit.tree.sha, tree: entries },
+      body: { base_tree: head.treeSha, tree: [entry] },
       stage: 'safe',
     });
 
     // 从这里开始产生提交，失败不再自动重试，避免重复产生远端提交
     const commit = await getJson(repoBase(owner, repo) + '/git/commits', {
       method: 'POST',
-      body: { message, tree: tree.sha, parents: [headSha] },
+      body: { message, tree: tree.sha, parents: [head.sha] },
       stage: 'write',
     });
 
@@ -273,7 +268,34 @@ function createGithubClient({
       stage: 'write',
     });
 
-    return { commitSha: commit.sha, results };
+    head.sha = commit.sha;
+    head.treeSha = tree.sha;
+    return { path: file.path, status: 'success', commitSha: commit.sha, blobSha, deleted: !!file.deleted };
+  }
+
+  /**
+   * 逐文件独立提交：每个文件单独完成一次远端提交，删除项在 tree 中以 sha: null 表达。
+   * 单个文件的冲突或非全局错误只记录在该文件结果里，继续处理下一个文件；
+   * 全局错误（401/403/404/429）立即抛出，并在 err.syncProgress 上带上已处理的逐文件结果与出错文件路径。
+   */
+  async function syncFiles({ owner, repo, branch, message, files }) {
+    const results = [];
+    let head = null;
+
+    for (const file of files) {
+      try {
+        if (head === null) head = await readHead({ owner, repo, branch });
+        results.push(await writeOneFile({ owner, repo, branch, message, head, file }));
+      } catch (err) {
+        if (isGlobalError(err)) {
+          err.syncProgress = { results: results.slice(), path: file.path };
+          throw err;
+        }
+        results.push({ path: file.path, status: 'error', code: err.code, message: err.message || String(err) });
+      }
+    }
+
+    return { results };
   }
 
   /** 当前 token 对应的登录账号 login；创建个人仓库与拼装地址都需要它 */
