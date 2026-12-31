@@ -208,4 +208,12 @@ function classifyError(err) {
   };
 }
 
-module.exports = { classifyError };
+// 401/403/404/429 对后续文件必然同样失败：遇到就中止整次同步，不再逐个文件重试
+const GLOBAL_ERROR_CODES = new Set(['unauthorized', 'github_forbidden', 'github_not_found', 'github_rate_limited']);
+
+/** 判断错误是否为全局性错误（对后续文件必然同样失败） */
+function isGlobalError(err) {
+  return GLOBAL_ERROR_CODES.has(classifyError(err).code);
+}
+
+module.exports = { classifyError, isGlobalError };
