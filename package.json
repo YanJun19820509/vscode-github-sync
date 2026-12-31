@@ -30,7 +30,7 @@
       "activitybar": [
         {
           "id": "githubSync",
-          "title": "GitHub 同步",
+          "title": "sync",
           "icon": "assets/icon.svg"
         }
       ]
@@ -48,52 +48,52 @@
       {
         "command": "githubSync.openPanel",
         "title": "打开控制面板",
-        "category": "GitHub 同步",
+        "category": "sync",
         "icon": "$(settings-gear)"
       },
       {
         "command": "githubSync.syncStaged",
         "title": "同步暂存区到远端",
-        "category": "GitHub 同步",
+        "category": "sync",
         "icon": "$(cloud-upload)"
       },
       {
         "command": "githubSync.checkStatus",
         "title": "比对本地与远端",
-        "category": "GitHub 同步",
+        "category": "sync",
         "icon": "$(diff)"
       },
       {
         "command": "githubSync.showDiff",
         "title": "查看与远端的差异",
-        "category": "GitHub 同步"
+        "category": "sync"
       },
       {
         "command": "githubSync.createRepo",
         "title": "创建 GitHub 仓库",
-        "category": "GitHub 同步",
+        "category": "sync",
         "icon": "$(repo-create)"
       },
       {
         "command": "githubSync.cloneRepo",
         "title": "克隆 GitHub 仓库",
-        "category": "GitHub 同步",
+        "category": "sync",
         "icon": "$(repo-clone)"
       },
       {
         "command": "githubSync.signIn",
         "title": "登录 GitHub",
-        "category": "GitHub 同步"
+        "category": "sync"
       },
       {
         "command": "githubSync.signOut",
         "title": "退出登录（清除本机保存的 token）",
-        "category": "GitHub 同步"
+        "category": "sync"
       },
       {
         "command": "githubSync.showOutput",
         "title": "显示输出日志",
-        "category": "GitHub 同步"
+        "category": "sync"
       }
     ],
     "menus": {
@@ -111,7 +111,7 @@
       ]
     },
     "configuration": {
-      "title": "GitHub 同步",
+      "title": "sync",
       "properties": {
         "githubSync.owner": {
           "type": "string",
