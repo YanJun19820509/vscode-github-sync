@@ -588,7 +588,7 @@ function renderResult(result) {
   box.className = 'list small';
   byId('resultBox').open = true;
 
-  if (result.status === 'empty' || result.status === 'cancelled') {
+  if (result.status === 'cancelled' || (result.status === 'empty' && !(result.files || []).length)) {
     box.textContent = result.message || result.status;
     return;
   }
@@ -596,15 +596,24 @@ function renderResult(result) {
   const head = document.createElement('div');
   head.className = 'small muted';
   const where = result.owner ? result.owner + '/' + result.repo + '@' + result.branch + ' · ' : '';
-  const commit = result.commitSha ? '提交 ' + shortSha(result.commitSha) : result.status;
-  head.textContent = where + commit + (result.fetchNote || '');
+  const files = result.files || [];
+  const successCount = files.filter((file) => file.status === 'success').length;
+  const commitCount = files.filter((file) => file.commitSha).length;
+  const label = result.status === 'success' ? '全部成功' : result.status === 'partial' ? '部分成功' : result.status === 'empty' ? '全部已一致' : '失败';
+  head.textContent =
+    where + label + ' ' + successCount + ' / ' + files.length + ' 个文件，' + commitCount + ' 个提交' + (result.fetchNote || '');
   box.appendChild(head);
 
-  for (const file of result.files || []) {
+  for (const file of files) {
     let text = '跳过';
-    if (file.status === 'success') text = file.deleted ? '已删除' : '已写入';
-    else if (file.status === 'conflict') text = '冲突：远端 ' + shortSha(file.remoteSha);
-    else if (file.status === 'rejected' || file.status === 'error') text = file.note || '失败';
+    if (file.status === 'success') {
+      text = file.deleted ? '已删除' : '已写入';
+      if (file.commitSha) text += ' · ' + shortSha(file.commitSha);
+      if (file.alreadyAbsent) text += '（远端已无此文件）';
+    } else if (file.status === 'conflict') text = '冲突：远端 ' + shortSha(file.remoteSha);
+    else if (file.status === 'rejected') text = '拒绝：' + (file.note || '不满足同步条件');
+    else if (file.status === 'error') text = '失败：' + (file.note || '');
+    else if (file.status === 'skipped') text = '跳过：' + (file.note || '');
     box.appendChild(itemRow(file.path, text, null));
   }
 }
